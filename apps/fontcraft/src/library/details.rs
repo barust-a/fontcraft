@@ -829,7 +829,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
     let mut print = None;
     let printing = library.printing.busy();
     let mut resolve = None;
-    for (face, file, scanned) in shown {
+    for &(face, file, scanned) in &shown {
         let mut heading = vec![face.style.to_string()];
         if all.iter().filter(|other| other.style == face.style).count() > 1 {
             if active_here(face, file) {
@@ -881,6 +881,13 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             if Button::new(words.print_button.clone()).variant(Variant::GHOST).enabled(!printing).id_salt("print").show(ui).clicked() {
                 print = Some(face.id);
             }
+            // The style is in another file too, as another version of it: the copies of one that has
+            // several each have the button.
+            let twin = shown.iter().any(|(other, at, _)| other.style == face.style && at.key.path != file.key.path);
+            let single = snapshot.copies(face).len() + snapshot.hidden_copies(face).len() < 2;
+            if twin && single && super::duplicates::library_file(snapshot, &file.key.path).is_some() && delete_button(ui, words, "delete") {
+                resolve = Some((face.id, CopyAsk::Delete(file.key.path.clone())));
+            }
             if let Some(asked) = copies(ui, library, snapshot, face, words) {
                 match asked {
                     CopyAsk::Reveal(path) => reveal = Some(path),
@@ -906,6 +913,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
         Some((face, CopyAsk::Use(path))) => library.use_copy(face, &path),
         Some((face, CopyAsk::Hide(path))) => library.hide_copy(face, &path),
         Some((_, CopyAsk::Show(path))) => library.show_copy(&path),
+        Some((_, CopyAsk::Delete(path))) => library.ask(Action::AskTrashFiles(vec![path])),
         Some((_, CopyAsk::Reveal(_))) | None => {}
     }
 }
@@ -916,12 +924,18 @@ enum CopyAsk {
     Use(PathBuf),
     Hide(PathBuf),
     Show(PathBuf),
+    Delete(PathBuf),
+}
+
+/// The button that asks to move one file to the trash; whether it was clicked.
+fn delete_button(ui: &mut Ui, words: &LibraryWords, salt: impl std::hash::Hash + std::fmt::Debug) -> bool {
+    Button::new(words.delete_file.clone()).variant(Variant::GHOST).icon(IconId::new("trash")).id_salt(salt).show(ui).clicked()
 }
 
 /// The copies of `face` when it has more than one, hidden ones included: each with its folder,
 /// then its file name, date, size, version and where it stands, and the buttons that show it in
-/// its folder, use it or hide it; then the hidden copies, each with the button that shows it in
-/// the library again.
+/// its folder, use it, hide it or delete it; then the hidden copies, each with the buttons that
+/// show it in the library again and delete it. An installed copy can't be deleted.
 fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord, words: &LibraryWords) -> Option<CopyAsk> {
     let (listed, hidden) = super::copies::copies_of(library, snapshot, face);
     if listed.len() + hidden.len() < 2 {
@@ -973,6 +987,9 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
                 if own && hideable && Button::new(words.hide_copy.clone()).variant(Variant::GHOST).id_salt(("copy-hide", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Hide(info.path.clone()));
                 }
+                if own && delete_button(ui, words, ("copy-delete", at)) {
+                    asked = Some(CopyAsk::Delete(info.path.clone()));
+                }
             });
         });
     }
@@ -985,6 +1002,9 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
                 SelectableText::new(name.clone(), &file).multiline().role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                 if Button::new(words.show_copy.clone()).variant(Variant::GHOST).id_salt(("copy-show", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Show(path.clone()));
+                }
+                if delete_button(ui, words, ("hidden-delete", at)) {
+                    asked = Some(CopyAsk::Delete(path.clone()));
                 }
             });
         }
