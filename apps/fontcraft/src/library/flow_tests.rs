@@ -5964,6 +5964,10 @@ fn library_with_two_copies(fonts: &TempFolder, ledger: &TempFolder) -> (Fixture,
 fn library_with_two_copies_over(fonts: &TempFolder, ledger: &TempFolder, fake: &Arc<Fake>) -> (Fixture, Shared, PathBuf, PathBuf) {
     let (old, new) = (fonts.0.join("Hack-Regular.ttf"), fonts.0.join("New").join("Hack-Regular.ttf"));
     let (mut fx, shared) = open_library(fonts, ledger, fake);
+    // A trash of the test's own: the system's would fill up with fonts.
+    let bin = ledger.0.join("bin");
+    std::fs::create_dir_all(&bin).expect("the folder is made");
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin)));
     std::fs::create_dir_all(new.parent().expect("a folder")).expect("the folder is made");
     std::fs::write(&new, HACK_REGULAR).expect("a font is written");
     let day_after = std::time::SystemTime::now() + Duration::from_secs(86_400);
@@ -5971,6 +5975,16 @@ fn library_with_two_copies_over(fonts: &TempFolder, ledger: &TempFolder, fake: &
     shared.borrow().as_ref().expect("open").service.rescan();
     settle_library_until(&mut fx, &shared, |library| [&old, &new].iter().all(|path| read_as_on_disk(library, path)));
     (fx, shared, old, new)
+}
+
+/// Picks `kept` in the menu of `group` on the Duplicates page that ticks every file but one.
+fn tick_all_but(fx: &mut Fixture, shared: &Shared, group: &str, kept: &str) {
+    let name = format!("Tick All but the… ({group})");
+    let opener = fx.by_label(&name).unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(fx)));
+    fx.click(&opener).settle();
+    let row = menu_item(fx, kept);
+    fx.click(&row).settle();
+    run_fired(fx, shared);
 }
 
 /// Ticks the files `paths` and asks for their deletion, as the page's confirmation does.
@@ -6005,7 +6019,7 @@ fn deleting_all_but_the_oldest_copy_removes_the_newer_file_and_keeps_the_font() 
         let library = held.as_mut().expect("open");
         let list = library.duplicates();
         assert!(list.iter().any(|duplicate| duplicate.copies.len() == 2), "the font is listed with both copies: {list:?}");
-        duplicates::all_but_oldest(&list)
+        duplicates::all_but(&list, duplicates::Keep::Oldest)
     };
     assert_eq!(ticked.iter().collect::<Vec<_>>(), vec![&new], "only the newer copy is ticked");
     tick_and_delete(&shared, &ticked.into_iter().collect::<Vec<_>>());
@@ -6016,6 +6030,149 @@ fn deleting_all_but_the_oldest_copy_removes_the_newer_file_and_keeps_the_font() 
     let held = shared.borrow();
     let library = held.as_ref().expect("open");
     assert!(library.snapshot.files.iter().any(|file| file.key.path == old), "the library still has the font");
+}
+
+/// Hack with the version `version`, as long as its own.
+fn hack_version(version: &str) -> Vec<u8> {
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let own = "Version 3.003";
+    let name = format!("Version {version}");
+    assert_eq!(name.len(), own.len(), "the version takes the room of the font's own");
+    let mut found = false;
+    let font = with_table(HACK_REGULAR, b"name", |table| {
+        for (from, to) in [(wide(own), wide(&name)), (own.as_bytes().to_vec(), name.as_bytes().to_vec())] {
+            for at in 0..=table.len() - from.len() {
+                if table[at..].starts_with(&from) {
+                    table[at..at + to.len()].copy_from_slice(&to);
+                    found = true;
+                }
+            }
+        }
+    });
+    assert!(found, "the font names its version");
+    font
+}
+
+#[test]
+fn ticking_all_but_one_keeps_the_oldest_newest_largest_or_smallest_copy_and_the_oldest_of_one_size() {
+    use duplicates::Keep;
+
+    let (fonts, ledger) = (temp_folder("dup-keep"), temp_folder("dup-keep-ledger"));
+    let (mut fx, shared, oldest, newest) = library_with_two_copies(&fonts, &ledger);
+    let kept = |shared: &Shared, keep| {
+        let list = shared.borrow_mut().as_mut().expect("open").duplicates();
+        let ticked = duplicates::all_but(&list, keep);
+        list.iter().flat_map(|font| &font.copies).map(|copy| copy.path.clone()).filter(|path| !ticked.contains(path)).collect::<Vec<_>>()
+    };
+    for keep in [Keep::Oldest, Keep::Largest, Keep::Smallest] {
+        assert_eq!(kept(&shared, keep), std::slice::from_ref(&oldest), "of two copies of one size, {keep:?}");
+    }
+    assert_eq!(kept(&shared, Keep::Newest), std::slice::from_ref(&newest));
+
+    // Bytes after the tables make the file longer and leave the font the same.
+    let longer = |by: usize| [HACK_REGULAR, vec![0; by].as_slice()].concat();
+    let largest = fonts.0.join("Large").join("Hack-Regular.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&largest), &longer(4096));
+    std::fs::write(&oldest, longer(1024)).expect("a font is written");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&oldest).and_then(|file| file.set_modified(long_ago)).expect("the copy is dated");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &oldest));
+    for (keep, path) in [(Keep::Oldest, &oldest), (Keep::Newest, &newest), (Keep::Largest, &largest), (Keep::Smallest, &newest)] {
+        assert_eq!(kept(&shared, keep), std::slice::from_ref(path), "{keep:?}");
+    }
+}
+
+#[test]
+fn the_duplicates_page_lists_versions_of_a_style_apart_from_copies_and_undo_brings_a_deleted_one_back() {
+    let (fonts, ledger) = (temp_folder("dup-versions"), temp_folder("dup-versions-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared, old, copy) = library_with_two_copies_over(&fonts, &ledger, &fake);
+    // The later version is in the file that changed first.
+    let later = fonts.0.join("Later").join("Hack-Regular.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&later), &hack_version("4.000"));
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(864_000);
+    std::fs::File::options().write(true).open(&later).and_then(|file| file.set_modified(long_ago)).expect("the version is dated");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &later));
+    let ticked = |shared: &Shared| shared.borrow().as_ref().expect("open").duplicates.ticked.iter().cloned().collect::<Vec<_>>();
+
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    tick_all_but(&mut fx, &shared, "Exact Copies", "Oldest");
+    assert_eq!(ticked(&shared), std::slice::from_ref(&copy), "ticking the copies leaves the versions alone");
+    shared.borrow_mut().as_mut().expect("open").duplicates.ticked.clear();
+    fx.window(vec2(900.0, 1100.0)).settle();
+    fx.settle();
+    assert!(seen(&fx).iter().any(|text| text.starts_with("Version 4.000 · ")), "a row names its version: {:?}", seen(&fx));
+    tick_all_but(&mut fx, &shared, "Different Versions", "Newest");
+    let mut both = vec![old.clone(), copy.clone()];
+    both.sort();
+    assert_eq!(ticked(&shared), both, "the later version stays, though its file is older");
+
+    tick_all_but(&mut fx, &shared, "Different Versions", "Smallest");
+    tick_all_but(&mut fx, &shared, "Different Versions", "Oldest");
+    assert_eq!(ticked(&shared).len(), 2, "one file of the style stays");
+    assert!(ticked(&shared).contains(&later), "the later version goes: {:?}", ticked(&shared));
+    let delete = fx.by_label("Delete 2 Ticked Files…").unwrap_or_else(|| panic!("the button counts the files: {:?}", seen(&fx)));
+    fx.click(&delete).settle();
+    run_fired(&mut fx, &shared);
+    let warned = |fx: &Fixture| seen(fx).iter().any(|text| text.contains("in no other file"));
+    assert!(warned(&fx), "the confirmation says that a version goes: {:?}", seen(&fx));
+    fx.advance(2.0);
+    fx.settle();
+    let confirm = fx.by_label("Yes, Delete 2 Files").unwrap_or_else(|| panic!("the confirmation can be taken: {:?}", seen(&fx)));
+    fx.click(&confirm).settle();
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    assert!(!later.exists() && old.is_file() != copy.is_file(), "one file stays");
+    assert_eq!(shared.borrow().as_ref().expect("open").duplicates.outcome.as_ref().map(|outcome| outcome.deleted), Some(2));
+}
+
+#[test]
+fn undo_brings_a_deleted_duplicate_back_and_the_page_no_longer_says_it_is_gone() {
+    let (fonts, ledger) = (temp_folder("dup-undo"), temp_folder("dup-undo-ledger"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    assert!(!new.exists() && old.is_file(), "the copy is in the trash");
+    fx.settle();
+    let undo = fx.by_label("Undo").unwrap_or_else(|| panic!("the page offers to undo: {:?}", seen(&fx)));
+    fx.click(&undo).settle();
+    run_fired(&mut fx, &shared);
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &new));
+    assert!(new.is_file(), "the copy is back");
+    assert!(shared.borrow().as_ref().expect("open").duplicates.outcome.is_none(), "the page says nothing of the deletion");
+}
+
+#[test]
+fn a_file_with_the_last_version_of_a_style_is_not_deleted_and_one_beside_another_version_is() {
+    let (fonts, ledger) = (temp_folder("dup-last-version"), temp_folder("dup-last-version-ledger"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    let other = fonts.0.join("Other").join("Hack-Regular.ttf");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&other), &hack_version("4.000"));
+    let delete = |fx: &mut Fixture, paths: &[PathBuf]| {
+        shared.borrow_mut().as_mut().expect("open").duplicates.outcome = None;
+        tick_and_delete(&shared, paths);
+        settle_library_until(fx, &shared, |library| library.duplicates.outcome.is_some());
+        shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went")
+    };
+    let outcome = delete(&mut fx, &[old.clone(), new.clone(), other.clone()]);
+    assert!(outcome.refused.is_some_and(|why| why.contains("last copy")), "a file of the style has to stay");
+    assert!(old.is_file() && new.is_file() && other.is_file(), "nothing is deleted");
+
+    // The other version is damaged, so it doesn't stand in for the whole one.
+    std::fs::write(&other, &hack_version("4.000")[..290_000]).expect("the version is damaged");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| read_as_on_disk(library, &other));
+    shared.borrow_mut().as_mut().expect("open").duplicates.ticked.clear();
+    delete(&mut fx, &[old.clone(), new.clone()]);
+    assert!(old.is_file() && new.is_file(), "a damaged version doesn't count as one that stays");
+
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&other), &hack_version("4.000"));
+    shared.borrow_mut().as_mut().expect("open").duplicates.ticked.clear();
+    let outcome = delete(&mut fx, std::slice::from_ref(&other));
+    assert_eq!(outcome.deleted, 1, "a version goes while another stays: {outcome:?}");
+    assert!(!other.exists() && old.is_file() && new.is_file());
 }
 
 #[test]
@@ -6043,7 +6200,7 @@ fn a_copy_whose_file_is_gone_does_not_count_as_one_that_stays() {
         let mut held = shared.borrow_mut();
         let library = held.as_mut().expect("open");
         let list = library.duplicates();
-        assert!(duplicates::all_but_oldest(&list).is_empty(), "the only file on disk is not ticked: {list:?}");
+        assert!(duplicates::all_but(&list, duplicates::Keep::Oldest).is_empty(), "the only file on disk is not ticked: {list:?}");
     }
     tick_and_delete(&shared, std::slice::from_ref(&new));
     fx.settle();
@@ -6230,7 +6387,7 @@ fn of_two_damaged_copies_that_are_the_same_one_can_be_deleted_and_the_whole_one_
         read_as_on_disk(library, path) && library.snapshot.files.iter().any(|file| file.key.path == *path && file.check.is_some())
     };
     settle_library_until(&mut fx, &shared, |library| checked(library, &old) && checked(library, &new));
-    let ticked = |shared: &Shared| duplicates::all_but_oldest(&shared.borrow_mut().as_mut().expect("open").duplicates());
+    let ticked = |shared: &Shared| duplicates::all_but(&shared.borrow_mut().as_mut().expect("open").duplicates(), duplicates::Keep::Oldest);
     assert_eq!(ticked(&shared), std::collections::BTreeSet::from([old.clone()]), "the older copy is damaged, so the whole one stays");
 
     std::fs::write(&new, &cut).expect("the newer copy is damaged the same way");
@@ -6561,9 +6718,7 @@ fn the_delete_confirmation_closes_when_nothing_is_ticked_and_stays_closed() {
     let (fonts, ledger) = (temp_folder("duplicates-untick"), temp_folder("duplicates-untick-ledger"));
     let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
     open_settings_page(&mut fx, &shared, "Duplicates");
-    let tick = fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(&fx)));
-    fx.click(&tick).settle();
-    run_fired(&mut fx, &shared);
+    tick_all_but(&mut fx, &shared, "Exact Copies", "Oldest");
     let delete = fx.by_label("Delete 1 Ticked File…").unwrap_or_else(|| panic!("the delete button counts the ticked file: {:?}", seen(&fx)));
     fx.click(&delete).settle();
     run_fired(&mut fx, &shared);
@@ -6586,9 +6741,7 @@ fn the_duplicates_page_asks_before_deleting_naming_each_file_and_cancel_deletes_
     let (fonts, ledger) = (temp_folder("duplicates-page"), temp_folder("duplicates-page-ledger"));
     let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
     open_settings_page(&mut fx, &shared, "Duplicates");
-    let tick = fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(&fx)));
-    fx.click(&tick).settle();
-    run_fired(&mut fx, &shared);
+    tick_all_but(&mut fx, &shared, "Exact Copies", "Oldest");
     let delete = fx.by_label("Delete 1 Ticked File…").unwrap_or_else(|| panic!("the delete button counts the ticked file: {:?}", seen(&fx)));
     fx.click(&delete).settle();
     run_fired(&mut fx, &shared);
@@ -6596,7 +6749,7 @@ fn the_duplicates_page_asks_before_deleting_naming_each_file_and_cancel_deletes_
     assert!(on_screen(&fx, "Delete 1 duplicate font file?"), "the confirmation asks: {:?}", seen(&fx));
     let path = new.display().to_string();
     assert!(fx.texts().iter().any(|painted| painted.text == path), "it names the file: {:?}", seen(&fx));
-    assert!(seen(&fx).iter().any(|text| text.contains("permanently")), "it warns the deletion is for good: {:?}", seen(&fx));
+    assert!(seen(&fx).iter().any(|text| text.contains("Undo can bring them back")), "it says where the file goes: {:?}", seen(&fx));
     let cancel = fx.by_label("Cancel").unwrap_or_else(|| panic!("the confirmation can be cancelled: {:?}", seen(&fx)));
     fx.click(&cancel).settle();
     fx.settle();
@@ -9144,8 +9297,8 @@ fn the_duplicates_page_keeps_its_buttons_in_place_while_the_copies_scroll_under_
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
     add_fonts(&mut fx, &shared, &copies, HACK_REGULAR);
     open_settings_page(&mut fx, &shared, "Duplicates");
-    let tick = || "Tick All but the Oldest Copy";
-    let before = fx.by_label(tick()).unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(&fx))).rect;
+    let tick = || "Untick All";
+    let before = fx.by_label(tick()).unwrap_or_else(|| panic!("the page shows its buttons: {:?}", seen(&fx))).rect;
     let first = copies[0].display().to_string();
     let row = |fx: &Fixture| fx.texts().iter().find(|painted| painted.text == first).map(|painted| painted.rect);
     let listed = row(&fx).unwrap_or_else(|| panic!("the first copy is listed: {:?}", seen(&fx)));
@@ -9163,7 +9316,7 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
     add_fonts(&mut fx, &shared, &copies, HACK_REGULAR);
     open_settings_page(&mut fx, &shared, "Duplicates");
-    let tick = |fx: &Fixture| fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(fx))).rect;
+    let tick = |fx: &Fixture| fx.by_label("Untick All").unwrap_or_else(|| panic!("the page shows its buttons: {:?}", seen(fx))).rect;
     let names = |text: &str, path: &PathBuf| text.starts_with(&path.display().to_string()) && text.contains("wasn't deleted");
     // The height the files not deleted show in, the list's last lines: a text is clipped to what the list shows of it.
     let list = |fx: &mut Fixture| {
@@ -9204,7 +9357,7 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
         // The gap over the first line may be in view too.
         assert!(height + 4.0 >= crate::settings::LEAST_LIST, "the list keeps its least height in a window of {size:?}: {height}");
     }
-    assert!(on_screen(&fx, "Deleted 0 files. 9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
     // Each is named at the list's end, from the last up.
     let at = craft::egui::pos2(tick(&fx).left(), 500.0);
     fx.advance(1.0);
@@ -11669,10 +11822,11 @@ fn library_with_sixty_duplicates(fonts: &TempFolder, ledger: &TempFolder) -> (Fi
     let (mut fx, shared) = open_library(fonts, ledger, &Arc::new(Fake::default()));
     let mut copies = Vec::new();
     for by in 1..=60 {
-        let paths = ["A", "B"].map(|folder| fonts.0.join(folder).join(format!("Ubuntu{by:02}.ttf")));
+        let paths = ["A", "B"].map(|folder| fonts.0.join(folder).join(format!("H{by:03}.ttf")));
         for path in &paths {
             std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
-            std::fs::write(path, edited_by(UBUNTU_LIGHT, by)).expect("a font is written");
+            // Of a family of its own: files of one style would be versions of it.
+            std::fs::write(path, hack_named(&format!("H{by:03}"))).expect("a font is written");
         }
         copies.extend(paths);
     }
@@ -11697,10 +11851,12 @@ fn tab_goes_on_from_a_clicked_path_in_the_duplicates_and_back_past_the_top_of_th
     let order: Vec<PathBuf> = list.iter().flat_map(|duplicate| duplicate.copies.iter().map(|copy| copy.path.clone())).collect();
     let over = (Room::Window.size() / 2.0).to_pos2();
     fx.frame(vec![pointer::moved(over), pointer::wheel(-3000.0)]).settle();
-    // The first copy in view.
+    // The first copy in view: one drawn may still be scrolled behind the buttons over the list.
     let boxes = |fx: &Fixture| {
         let texts = fx.texts();
-        order.iter().position(|copy| texts.iter().any(|text| text.text == copy.display().to_string()))
+        let top = fx.by_label("Delete 0 Ticked Files…").expect("the button over the list").rect.bottom();
+        let shown = |copy: &PathBuf| texts.iter().any(|text| text.text == copy.display().to_string() && text.rect.top() > top);
+        order.iter().position(shown)
     };
     let first = boxes(&fx).unwrap_or_else(|| panic!("copies are in view: {:?}", seen(&fx)));
     assert!(first > 20, "the list is far down: {first}");
@@ -11709,7 +11865,7 @@ fn tab_goes_on_from_a_clicked_path_in_the_duplicates_and_back_past_the_top_of_th
         let at = fx.texts().iter().find(|text| text.text == path).map(|text| text.rect.left_top() + vec2(4.0, 4.0)).expect("in view");
         fx.frame(vec![pointer::moved(at), pointer::press(at)]);
         fx.frame(vec![pointer::release(at)]).settle();
-        assert!(fx.focused_stop().is_some(), "the click gives the path the focus");
+        assert_eq!(focused_name(fx).as_deref(), Some("File"), "the click gives the path the focus");
     };
     // A path takes the focus from a click, to be selected, but Tab passes over it.
     click(&mut fx, first);

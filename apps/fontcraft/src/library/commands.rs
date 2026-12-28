@@ -15,6 +15,7 @@ use super::activation_ui::Unmet;
 use craft_font_activation::Request as ActivationRequest;
 use craft_font_library::{FamilyKey, Snapshot, View};
 
+use super::duplicates::{Group, Keep};
 use super::glyphs::{self, CopyWhat};
 use super::marks_ui::{self, Request};
 use super::smart_ui::Ask;
@@ -243,10 +244,31 @@ pub enum LibraryCommand {
     /// Tick, on the Duplicates page, every copy but each font's oldest.
     #[command(modal = "in_dialogs", label = "Tick All but the Oldest Copy", icon = "success")]
     TickDuplicateCopies,
+    /// Tick, on the Duplicates page, every copy but each font's newest.
+    #[command(modal = "in_dialogs", label = "Tick All but the Newest Copy", icon = "success")]
+    TickAllButNewestCopy,
+    /// Tick, on the Duplicates page, every copy but each font's largest.
+    #[command(modal = "in_dialogs", label = "Tick All but the Largest Copy", icon = "success")]
+    TickAllButLargestCopy,
+    /// Tick, on the Duplicates page, every copy but each font's smallest.
+    #[command(modal = "in_dialogs", label = "Tick All but the Smallest Copy", icon = "success")]
+    TickAllButSmallestCopy,
+    /// Tick, on the Duplicates page, every version but each style's oldest.
+    #[command(modal = "in_dialogs", label = "Tick All but the Oldest Version", icon = "success")]
+    TickAllButOldestVersion,
+    /// Tick, on the Duplicates page, every version but each style's newest.
+    #[command(modal = "in_dialogs", label = "Tick All but the Newest Version", icon = "success")]
+    TickAllButNewestVersion,
+    /// Tick, on the Duplicates page, every version but each style's largest file.
+    #[command(modal = "in_dialogs", label = "Tick All but the Largest Version", icon = "success")]
+    TickAllButLargestVersion,
+    /// Tick, on the Duplicates page, every version but each style's smallest file.
+    #[command(modal = "in_dialogs", label = "Tick All but the Smallest Version", icon = "success")]
+    TickAllButSmallestVersion,
     /// Untick every copy on the Duplicates page.
     #[command(modal = "in_dialogs", label = "Untick All Copies", icon = "eraser")]
     UntickDuplicateCopies,
-    /// Ask to delete the copies ticked on the Duplicates page, for good.
+    /// Ask to move the files ticked on the Duplicates page to the Trash.
     #[command(modal = "in_dialogs", label = "Delete Ticked Copies…", icon = "trash")]
     DeleteDuplicateCopies,
     /// Ask for font files and copy them into the standard folder.
@@ -257,7 +279,7 @@ pub enum LibraryCommand {
     #[command(label = "Clean Font Caches…", icon = "trash")]
     CleanFontCaches,
     /// Put the files of the last move to the Trash back into their folders.
-    #[command(label = "Undo Move to Trash", icon = "undo")]
+    #[command(modal = "in_dialogs", label = "Undo Move to Trash", icon = "undo")]
     UndoTrash,
     // Task f-print.
     /// Open the Print dialog over the specimen of the family the details pane is about, in the
@@ -819,10 +841,14 @@ impl Library {
             }
             LibraryCommand::ResolveDuplicates => self.place = Place::Library(View::NeedsAttention),
             LibraryCommand::ShowDuplicateFiles => self.show_duplicates(),
-            LibraryCommand::TickDuplicateCopies => {
-                let list = self.duplicates();
-                self.duplicates.ticked.set(super::duplicates::all_but_oldest(&list));
-            }
+            LibraryCommand::TickDuplicateCopies => self.tick_all_but(Group::Copies, Keep::Oldest),
+            LibraryCommand::TickAllButNewestCopy => self.tick_all_but(Group::Copies, Keep::Newest),
+            LibraryCommand::TickAllButLargestCopy => self.tick_all_but(Group::Copies, Keep::Largest),
+            LibraryCommand::TickAllButSmallestCopy => self.tick_all_but(Group::Copies, Keep::Smallest),
+            LibraryCommand::TickAllButOldestVersion => self.tick_all_but(Group::Versions, Keep::Oldest),
+            LibraryCommand::TickAllButNewestVersion => self.tick_all_but(Group::Versions, Keep::Newest),
+            LibraryCommand::TickAllButLargestVersion => self.tick_all_but(Group::Versions, Keep::Largest),
+            LibraryCommand::TickAllButSmallestVersion => self.tick_all_but(Group::Versions, Keep::Smallest),
             LibraryCommand::UntickDuplicateCopies => self.duplicates.ticked.clear(),
             LibraryCommand::DeleteDuplicateCopies => {
                 if !self.duplicates.ticked.is_empty() && !self.duplicates.busy() {

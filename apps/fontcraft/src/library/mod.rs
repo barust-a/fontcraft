@@ -138,7 +138,7 @@ pub enum Action {
     /// Take in what was dropped on the window or picked: folders are added to the library, font
     /// files copied into the standard folder and, with `mark`, added to that collection or tag.
     Import { paths: Vec<PathBuf>, mark: Option<marks_ui::Mark> },
-    /// Delete these files for good: copies of fonts the library has elsewhere (Settings ›
+    /// Move these files to the trash: copies or other versions of fonts the library keeps (Settings ›
     /// Duplicates).
     DeleteCopies(Vec<PathBuf>),
     /// Take in what was dropped on a library folder in the sidebar: font files are copied into
@@ -715,7 +715,7 @@ impl Library {
             activation_ui::take_many_answer(self, &mut answer);
         }
         trash::pump(self, dialogs, words, format);
-        duplicates::pump(self, words, format);
+        duplicates::pump(self, words);
         caches::pump(self, dialogs, words, format);
         smart_ui::pump(self, dialogs);
         marks_ui::pump(self, dialogs, words);
