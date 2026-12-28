@@ -885,10 +885,11 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             // several each have the button.
             let twin = shown.iter().any(|(other, at, _)| other.style == face.style && at.key.path != file.key.path);
             let single = snapshot.copies(face).len() + snapshot.hidden_copies(face).len() < 2;
-            if twin && single && super::duplicates::library_file(snapshot, &file.key.path).is_some() && delete_button(ui, words, "delete") {
+            let own = || super::duplicates::library_file(snapshot, &file.key.path).is_some() && !library.lists_installed(&file.key.path);
+            if twin && single && own() && delete_button(ui, words, "delete") {
                 resolve = Some((face.id, CopyAsk::Delete(file.key.path.clone())));
             }
-            if let Some(asked) = copies(ui, library, snapshot, face, words) {
+            if let Some(asked) = copies(ui, library, snapshot, face, twin, words) {
                 match asked {
                     CopyAsk::Reveal(path) => reveal = Some(path),
                     other => resolve = Some((face.id, other)),
@@ -935,12 +936,18 @@ fn delete_button(ui: &mut Ui, words: &LibraryWords, salt: impl std::hash::Hash +
 /// The copies of `face` when it has more than one, hidden ones included: each with its folder,
 /// then its file name, date, size, version and where it stands, and the buttons that show it in
 /// its folder, use it, hide it or delete it; then the hidden copies, each with the buttons that
-/// show it in the library again and delete it. An installed copy can't be deleted.
-fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord, words: &LibraryWords) -> Option<CopyAsk> {
+/// show it in the library again and delete it. An installed copy can't be deleted, nor the one file
+/// of a style: a collection can hold a font twice, and `twin` is whether another version of the
+/// style is in another file.
+fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord, twin: bool, words: &LibraryWords) -> Option<CopyAsk> {
     let (listed, hidden) = super::copies::copies_of(library, snapshot, face);
     if listed.len() + hidden.len() < 2 {
         return None;
     }
+    let mut paths = listed.iter().map(|info| &info.path).chain(&hidden);
+    let first = paths.next();
+    let several = twin || paths.any(|path| Some(path) != first);
+    let deletable = |path: &Path| several && !library.lists_installed(path);
     let env = Env::of(ui);
     let (units, dates) = (env.units(), env.dates());
     let refused = library.activation.refused(words);
@@ -987,7 +994,7 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
                 if own && hideable && Button::new(words.hide_copy.clone()).variant(Variant::GHOST).id_salt(("copy-hide", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Hide(info.path.clone()));
                 }
-                if own && delete_button(ui, words, ("copy-delete", at)) {
+                if own && deletable(&info.path) && delete_button(ui, words, ("copy-delete", at)) {
                     asked = Some(CopyAsk::Delete(info.path.clone()));
                 }
             });
@@ -1003,7 +1010,7 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
                 if Button::new(words.show_copy.clone()).variant(Variant::GHOST).id_salt(("copy-show", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Show(path.clone()));
                 }
-                if delete_button(ui, words, ("hidden-delete", at)) {
+                if deletable(path) && delete_button(ui, words, ("hidden-delete", at)) {
                     asked = Some(CopyAsk::Delete(path.clone()));
                 }
             });

@@ -917,7 +917,12 @@ fn find(library: &Library, subject: &Subject) -> Found {
         }
         Subject::Files(_) => {
             found.others = plan.files.iter().any(|(_, faces)| faces.iter().filter_map(family_of).collect::<HashSet<_>>().len() > 1);
-            let goes = |face: &FaceRecord| snapshot.copies(face).iter().chain(snapshot.hidden_copies(face)).all(|copy| moves(copy.file));
+            // An earlier move may still be taking another copy.
+            let leaves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| library.trash.leaving(&entry.key.path));
+            let goes = |face: &FaceRecord| {
+                let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
+                copies.all(|copy| moves(copy.file) || leaves(copy.file))
+            };
             found.last = plan.files.iter().flat_map(|(_, faces)| faces).filter_map(|id| snapshot.face(*id)).any(goes);
         }
     }

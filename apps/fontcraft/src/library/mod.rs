@@ -960,6 +960,12 @@ impl Library {
         self.installed_files.is_some()
     }
 
+    /// Whether the system lists the file at `path` among its installed fonts. Reads no disk, so it
+    /// can be asked in every pass, and knows no links: [`Library::is_installed`] does.
+    pub(crate) fn lists_installed(&self, path: &Path) -> bool {
+        self.installed_files.iter().flatten().any(|(installed, _)| installed == path)
+    }
+
     /// Whether the file at `path` is one of the fonts installed on the system, itself or through a
     /// link, in a library folder or not.
     pub(crate) fn is_installed(&self, path: &Path) -> bool {
