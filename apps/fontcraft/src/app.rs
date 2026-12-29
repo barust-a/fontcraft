@@ -123,7 +123,8 @@ impl FontCraft {
     }
 
     /// Switches the interface to `lang` at once: the words and command labels the Host gives,
-    /// the text direction, the interface fonts for its script and the menus.
+    /// the text direction, the interface fonts for its script, the menus, and how the library
+    /// sorts and searches names.
     fn switch_language(&mut self, lang: Lang) {
         self.commands.language(&self.language);
         if lang == self.host.lang() {
@@ -133,18 +134,22 @@ impl FontCraft {
         self.direction = self.parts.direction(lang);
         install_interface_fonts(&self.ctx, self.host.language_code(), CRAFT_FONTS);
         self.menus.relabel(lang);
+        self.views.library.set_language(self.host.language_code());
         self.ctx.request_repaint();
     }
 }
 
 impl ShellApp for FontCraft {
     fn frame_input(&mut self) -> FrameInput {
-        let root = self.look.root(&self.ctx).clone().direction(self.direction);
+        let root = self.look.root().direction(self.direction);
         let root = self.views.library.wheel_root(&self.ctx, root);
-        FrameInput::new(root).host(Arc::clone(&self.host)).commands(CommandInput::new().states(self.commands.states()))
+        let mut input = FrameInput::new(root).host(Arc::clone(&self.host)).commands(CommandInput::new().states(self.commands.states()));
+        self.look.frame(&self.ctx, &mut input);
+        input
     }
 
-    fn output(&mut self, output: FrameOutput) {
+    fn output(&mut self, mut output: FrameOutput) {
+        self.look.take_dropped(&mut output);
         for fired in output.fired {
             if let Some(command) = LibraryCommand::from_ref(&fired.command) {
                 self.views.library.run(&self.ctx, command, fired.source);
@@ -152,6 +157,8 @@ impl ShellApp for FontCraft {
                 self.switch_language(lang);
             }
         }
+        // A key whose command is off runs nothing; an activation key says why.
+        self.views.library.explain_declined(&output.declined);
     }
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -172,6 +179,9 @@ impl ShellApp for FontCraft {
         }
         self.views.library.flush();
         let deactivate = self.settings.lock().get().activation.deactivate_on_quit;
+        if deactivate {
+            self.views.library.leave_moved_fonts_off();
+        }
         self.views.library.quit(deactivate);
         CloseDecision::Close
     }

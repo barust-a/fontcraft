@@ -8,9 +8,10 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in ATTRIBUTION.md.
 
-Font indexes (compiled in through craft-font-store) — the Google Fonts and Noto indexes of
-github.com/storytold/craft-font-index, generated from the METADATA.pb files of github.com/google/fonts,
-the gflanguages data and the notofonts repositories, all Apache License 2.0. The indexes list fonts;
+Font indexes (compiled in through craft-font-store) — the Google Fonts, Noto and Craft Fonts indexes
+of github.com/storytold/craft-font-index, generated from the METADATA.pb files of
+github.com/google/fonts, the gflanguages data, the notofonts repositories and the family manifests of
+github.com/storytold/craft-font-mirror, all Apache License 2.0. The indexes list fonts;
 they contain no font files. Each font the app downloads is under the licence its family names (SIL
 Open Font License 1.1, Apache License 2.0 or the Ubuntu Font Licence 1.0), and the font store
 installs that licence file beside it.
@@ -25,3 +26,8 @@ crates/font-manager/src/panel/faces.rs and crates/font-manager/src/panel/samples
 Unicode character names (the `unicode_names2` crate, (MIT OR Apache-2.0) AND Unicode-DFS-2016): the
 names data is derived from the Unicode Character Database, Copyright (c) 1991-2024 Unicode, Inc.,
 distributed under the Unicode License (https://www.unicode.org/copyright.html).
+
+Unicode normalization data (the `unicode-normalization` crate, (MIT OR Apache-2.0) AND Unicode-3.0):
+the composition and decomposition data is derived from the Unicode Character Database, Copyright (c)
+1991-2023 Unicode, Inc., distributed under the Unicode License v3
+(https://www.unicode.org/license.txt).

@@ -1,4 +1,4 @@
-//! The Fonts panel: the installed fonts, the Google Fonts and Noto catalogues, and installing and removing through
+//! The Fonts panel: the installed fonts, the Google Fonts, Noto and Craft Fonts catalogues, and installing and removing through
 //! the suite's font store.
 
 mod i18n;
@@ -14,7 +14,7 @@ pub(crate) mod samples;
 pub(crate) mod specimen;
 pub(crate) mod subsets;
 
-pub use app::{FontsCommand, FontsPanel, FontsPanelView, FontsPanelWords, Options, Tab, install_interface_fonts};
+pub use app::{FontsPanel, FontsPanelView, FontsPanelWords, Options, Tab, install_interface_fonts};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

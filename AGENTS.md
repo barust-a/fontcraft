@@ -65,8 +65,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 
 FontCraft is the Craft App Suite's font app: a native Rust app on the craft-libs
 framework (egui). It lists the fonts the suite's apps see (the system's and the suite's font
-store), and installs and removes fonts from the Google Fonts and Noto collections in the font
-store. The product name is **FontCraft** in user-facing text; machine names are the
+store), and installs and removes fonts from the Google Fonts, Noto and Craft Fonts collections
+in the font store. The product name is **FontCraft** in user-facing text; machine names are the
 binary, the settings folder `fontcraft` and the app id `ai.storyteller.fontcraft`.
 No Tauri, Electron or webview shells.
 
@@ -83,7 +83,7 @@ apps/fontcraft             package fontcraft, binary fontcraft
   src/app.rs               FontCraft (ShellApp): the Host, settings, appearance, and the AppShell
                            over the Views
   src/fonts.rs             FontsView: FontsPanel over the font catalog and the suite's font store
-  src/remote/              FontsPanel: the Google Fonts and Noto browser, its details sheet,
+  src/remote/              FontsPanel: the online collections' browser, its details sheet,
                            download consent, install jobs and preview subsets, and its tests (tests.rs)
   src/library/             the library in the window: state and actions (mod.rs), commands,
                            top bar (topbar.rs), panes (layout.rs),
@@ -93,8 +93,9 @@ apps/fontcraft             package fontcraft, binary fontcraft
                            preview.rs), glyphs.rs, compare.rs, features_ui.rs,
                            facts_cache.rs, marks_ui.rs, smart_ui.rs, faces.rs, samples.rs,
                            activation(_ui).rs, styles.rs, Show in Folder (reveal.rs), CSS and
-                           collection export (export.rs), Move to Trash (trash.rs), copies of a
-                           font in several files (copies.rs), Import Fonts (import.rs)
+                           collection export (export.rs), Move to Trash (trash.rs, its record
+                           for Undo in trash/record.rs), copies of a font in several files
+                           (copies.rs), Import Fonts (import.rs)
   src/look.rs              SuiteLook: the suite's theme selection as the runtime's root values
   src/menus.rs             the menu bar: craft-menu's model over the commands, native on macOS
   src/settings.rs          the Settings window: Appearance, Library, Activation, Online, Start-up
@@ -106,9 +107,6 @@ crates/library             craft-font-library: the user's font library, no UI; W
                            files unpacked as they are read (webfont.rs)
 crates/activation          craft-font-activation: making library fonts active, no UI; web fonts
                            activated as the plain fonts they hold (unpacked.rs)
-crates/os-macos            craft-font-os-macos-shim: the CoreText calls
-crates/library             craft-font-library: the user's font library, no UI
-crates/activation          craft-font-activation: making library fonts active, no UI
 crates/os-macos            craft-font-os-macos-shim: the CoreText calls and the move to the Trash
 ```
 
