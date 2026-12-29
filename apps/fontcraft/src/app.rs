@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use craft::dialogs::service::{FilePanels, FileService};
-use craft::egui::{Context, Ui};
+use craft::egui::{Context, Ui, ViewportCommand};
 use craft::host::{Files, Jobs, ThreadJobs, Wake};
 use craft::i18n::{Direction, I18n, Lang};
 use craft::keymap::KeymapCommands;
+use craft::platform::open::Intake;
 use craft::prelude::{AppInfo, Host};
 use craft::settings::{SaveStatus, SharedSettings};
 use craft::ui::contract::CommandSet as _;
@@ -23,7 +24,7 @@ use craft::ui::shell::{AppShell, Slot, SlotSize, WindowDialogs};
 use crate::fonts::FontsView;
 use crate::language::Language;
 use crate::library::commands::{Commands, LibraryCommand};
-use crate::library::{self, Library};
+use crate::library::{self, Action, Library};
 use crate::look::SuiteLook;
 use crate::menus::Menus;
 use crate::prefs::{self, Prefs};
@@ -184,6 +185,21 @@ impl ShellApp for FontCraft {
         }
         self.views.library.quit(deactivate);
         CloseDecision::Close
+    }
+
+    fn opened(&mut self, ctx: &Context, requests: Vec<Intake>) {
+        for request in requests {
+            match request {
+                Intake::Open(paths) => {
+                    self.views.library.ask(Action::OpenFonts(paths));
+                    // A minimized window doesn't take the focus.
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                Intake::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Intake::Dropped { .. } | Intake::OpenFor { .. } | Intake::Bytes { .. } => {}
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui) {

@@ -137,6 +137,8 @@ pub enum Action {
     /// Take in what was dropped on the window or picked: folders are added to the library, font
     /// files copied into the standard folder and, with `mark`, added to that collection or tag.
     Import { paths: Vec<PathBuf>, mark: Option<marks_ui::Mark> },
+    /// Take in the font files the system asked the app to open, and show them.
+    OpenFonts(Vec<PathBuf>),
     /// Delete these files for good: copies of fonts the library has elsewhere (Settings ›
     /// Duplicates).
     DeleteCopies(Vec<PathBuf>),
@@ -231,6 +233,8 @@ pub struct Library {
     pub(crate) announced: Option<Filters>,
     /// The families that can't show the sample text are listed, dimmed.
     pub(crate) show_unfit: bool,
+    /// The family the list scrolls to in its next frame.
+    pub(crate) reveal: Option<FamilyKey>,
     /// The Language choice the sample text and reading direction last followed; `None` before the
     /// first frame, so the saved sample text stays as it was.
     language: Option<String>,
@@ -388,6 +392,7 @@ impl Library {
             hidden: 0,
             announced: None,
             show_unfit: false,
+            reveal: None,
             language: None,
             families: None,
             marks_cache: marks_ui::MarksCache::default(),
@@ -747,6 +752,7 @@ impl Library {
                 Action::ShowDetails(key) => self.open_details_of(key),
                 Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
+                Action::OpenFonts(paths) => import::open(self, words, format, paths),
                 Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),
                 Action::Print(ask) => print::carry_out(self, host, dialogs, words, ask),
                 Action::PickImport => {

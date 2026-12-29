@@ -5,7 +5,7 @@
 //! are, or their fonts copied into the import folder, as Settings › Import says. Fonts the
 //! library already has are handled as the settings say, or asked about once for the whole batch.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -59,6 +59,10 @@ pub struct State {
     note: Option<Note>,
     /// Imported faces to activate once the library has read them.
     activate: Vec<FaceId>,
+    /// Opened faces to show once the library has read them.
+    show: Vec<FaceId>,
+    /// A look at the folders was asked for, for the opened fonts waiting in `queued`.
+    looking: bool,
 }
 
 impl State {
@@ -81,6 +85,8 @@ struct Batch {
     ignored: usize,
     /// The folder on disk the fonts go into instead of the import folder.
     into: Option<PathBuf>,
+    /// The system asked the app to open them: they are shown once imported.
+    opened: bool,
 }
 
 /// A font file being imported, the subfolder of the target folder it goes in, and the ids of
@@ -135,6 +141,7 @@ struct Plan {
     clashes: Vec<Clash>,
     unreadable: usize,
     ignored: usize,
+    opened: bool,
 }
 
 impl Plan {
@@ -182,6 +189,7 @@ struct Report {
     faces: Vec<FaceId>,
     /// The faces already in the library that the user chose to use, to select.
     select: Vec<FaceId>,
+    opened: bool,
 }
 
 /// The note of the last import.
@@ -213,7 +221,38 @@ pub(super) fn begin(library: &mut Library, words: &LibraryWords, format: &Format
     if let Some(mark) = mark {
         super::marks_ui::keep(library, mark);
     }
-    library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into });
+    library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into, opened: false });
+}
+
+/// Takes in the font files the system asked the app to open, as if dropped on the window, and
+/// shows them.
+pub(super) fn open(library: &mut Library, words: &LibraryWords, format: &Format, paths: Vec<PathBuf>) {
+    let waiting = library.import.queued.len();
+    let files = paths.into_iter().filter(|path| !path.is_dir()).collect();
+    begin(library, words, format, files, None, None);
+    for batch in library.import.queued.range_mut(waiting..) {
+        batch.opened = true;
+    }
+}
+
+/// The next batch to import; the others don't wait for opened fonts that can't go yet.
+fn next_batch(library: &mut Library) -> Option<Batch> {
+    let ready = looked_for_opened(library);
+    let at = library.import.queued.iter().position(|batch| ready || !batch.opened)?;
+    library.import.queued.remove(at)
+}
+
+/// Whether the folders and the installed fonts were read since the waiting fonts were opened, asking
+/// for it first. Without it a font the library has would be copied again as the app starts.
+fn looked_for_opened(library: &mut Library) -> bool {
+    if !library.import.queued.iter().any(|batch| batch.opened) || library.installed_files.is_none() {
+        return false;
+    }
+    if !library.import.looking {
+        library.rescan();
+    }
+    library.import.looking = library.service.rescanning();
+    !library.import.looking
 }
 
 /// Once a pass, before the window's other prompts are read: takes the answers to the import's
@@ -234,8 +273,10 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
             Ok(Done::Checked(plan)) => {
                 library.import.running = None;
                 let prefs = library.settings.lock().get().import.clone();
-                let answer = Answer { same: prefs.same_place, other: prefs.in_library };
-                let ask_same = !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
+                // Opening the very file the library reads copies nothing and asks nothing.
+                let same = if plan.opened { SamePlace::UseExisting } else { prefs.same_place };
+                let answer = Answer { same, other: prefs.in_library };
+                let ask_same = !plan.opened && !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
                 let ask_other = !prefs.in_library_silent && plan.clashes.iter().any(|clash| !clash.same_place);
                 if ask_same || ask_other {
                     dialogs.open(ClashDialog::new(&plan, words, format, answer, (ask_same, ask_other)));
@@ -260,8 +301,9 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
         copy(library, host, plan, answer);
     }
     activate_read(library);
+    show_read(library);
     if library.import.idle()
-        && let Some(batch) = library.import.queued.pop_front()
+        && let Some(batch) = next_batch(library)
     {
         let folder = match &batch.into {
             Some(folder) => Some(folder.clone()),
@@ -300,6 +342,67 @@ fn activate_read(library: &mut Library) {
     }
 }
 
+/// Shows the opened faces once the library has read them all: selected and scrolled to, in the
+/// folder they are in.
+fn show_read(library: &mut Library) {
+    let read = |id: &FaceId| library.snapshot.face(*id).is_some();
+    if library.import.show.is_empty() || !library.import.show.iter().all(read) {
+        return;
+    }
+    let faces = std::mem::take(&mut library.import.show);
+    library.search.clear();
+    library.clear_filters();
+    library.show_unfit = true;
+    let view = folder_of_all(library, &faces).map_or(View::All, View::Folder);
+    if view.can_hide_non_text() && !library.view.show_non_text {
+        library.view.filters.categories = categories_with_hidden(library, &faces);
+    }
+    library.place = Place::Library(view);
+    select(library, &faces);
+    library.reveal = library.selection.lead.clone();
+}
+
+/// The category filter that lists every family of `faces` where symbol, maths and emoji fonts are
+/// left out; none when all of them are text fonts.
+fn categories_with_hidden(library: &Library, faces: &[FaceId]) -> Vec<String> {
+    let snapshot = &library.snapshot;
+    let families = faces.iter().filter_map(|id| snapshot.face(*id)).filter_map(|face| snapshot.family_of(face));
+    let categories: BTreeSet<_> = families.map(|family| (family.category.is_text(), family.category.id())).collect();
+    if categories.iter().all(|(text, _)| *text) {
+        return Vec::new();
+    }
+    categories.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+/// The folder of the library that holds a file of each of `faces`.
+fn folder_of_all(library: &Library, faces: &[FaceId]) -> Option<PathBuf> {
+    let snapshot = &library.snapshot;
+    let folders = |id: &FaceId| -> Vec<PathBuf> {
+        let copies = snapshot.face(*id).map(|face| snapshot.copies(face)).unwrap_or_default();
+        let files = copies.iter().filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.as_path());
+        files.filter(|path| library.in_library(path)).filter_map(Path::parent).map(Path::to_path_buf).collect()
+    };
+    folders(faces.first()?).into_iter().find(|folder| faces.iter().all(|id| folders(id).contains(folder)))
+}
+
+/// Selects the families of `faces` that the library has.
+fn select(library: &mut Library, faces: &[FaceId]) {
+    let mut keys: Vec<FamilyKey> = Vec::new();
+    for id in faces {
+        if let Some(family) = library.snapshot.face(*id).and_then(|face| library.snapshot.family_of(face))
+            && !keys.contains(&family.key)
+        {
+            keys.push(family.key.clone());
+        }
+    }
+    if let Some(lead) = keys.first().cloned() {
+        if !matches!(library.place, Place::Library(_)) {
+            library.place = Place::Library(View::All);
+        }
+        library.selection = Selection::new(keys, Some(lead.clone()), Some(lead));
+    }
+}
+
 /// After the folder picker for the standard folder answered: the batch that waited for it goes
 /// first when a folder was chosen, and is dropped when none was.
 pub(super) fn folder_chosen(library: &mut Library) {
@@ -312,7 +415,8 @@ pub(super) fn folder_chosen(library: &mut Library) {
 
 /// Reads the batch's files off the UI thread and finds the fonts the library already has.
 fn check(library: &mut Library, host: &Host, batch: Batch, folder: PathBuf, import_folder: Option<PathBuf>) {
-    let snapshot = Arc::clone(&library.snapshot);
+    // The service's: a look that has just ended is not in the library's own yet.
+    let snapshot = library.service.snapshot();
     let (send, receive) = channel();
     let wake = library.repaint.clone();
     host.jobs().spawn(
@@ -377,7 +481,16 @@ fn fonts_in(folder: &Path, keep_structure: bool) -> Vec<(PathBuf, PathBuf)> {
 
 /// The batch's files read and sorted: new to the library, already in it, or unreadable.
 fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Option<PathBuf>) -> Plan {
-    let mut plan = Plan { folder, import_folder, mark: batch.mark, fresh: Vec::new(), clashes: Vec::new(), unreadable: 0, ignored: batch.ignored };
+    let mut plan = Plan {
+        folder,
+        import_folder,
+        mark: batch.mark,
+        fresh: Vec::new(),
+        clashes: Vec::new(),
+        unreadable: 0,
+        ignored: batch.ignored,
+        opened: batch.opened,
+    };
     let mut files: Vec<(PathBuf, PathBuf)> = batch.files.into_iter().map(|file| (file, PathBuf::new())).collect();
     for dropped in &batch.folders {
         files.extend(fonts_in(dropped, batch.keep_structure));
@@ -450,7 +563,14 @@ fn existing(snapshot: &Snapshot, faces: &[ScannedFace], folder: &Path, target: O
 
 /// Copies the new files into the plan's folder and does `answer` with the clashes.
 fn carry_out(plan: Plan, answer: Answer) -> Report {
-    let mut report = Report { folder: plan.folder.clone(), mark: plan.mark, unreadable: plan.unreadable, ignored: plan.ignored, ..Report::default() };
+    let mut report = Report {
+        folder: plan.folder.clone(),
+        mark: plan.mark,
+        unreadable: plan.unreadable,
+        ignored: plan.ignored,
+        opened: plan.opened,
+        ..Report::default()
+    };
     let folder = &plan.folder;
     if !folder.is_dir() {
         report.missing = true;
@@ -475,7 +595,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
     for clash in plan.clashes {
         if clash.same_place {
             match answer.same {
-                SamePlace::Skip => report.skipped += 1,
+                SamePlace::Skip => skip(&mut report, clash),
                 SamePlace::Copy => keep(&mut report, clash.incoming),
                 SamePlace::UseExisting => use_existing(&mut report, clash),
                 SamePlace::ReadAgain => {
@@ -486,7 +606,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
             continue;
         }
         match answer.other {
-            InLibrary::Skip => report.skipped += 1,
+            InLibrary::Skip => skip(&mut report, clash),
             InLibrary::Duplicate => keep(&mut report, clash.incoming),
             InLibrary::UseExisting => use_existing(&mut report, clash),
             InLibrary::Replace if !clash.same_font => keep(&mut report, clash.incoming),
@@ -510,6 +630,14 @@ fn use_existing(report: &mut Report, clash: Clash) {
     report.existing += 1;
     report.faces.extend(&clash.existing_faces);
     report.select.extend(clash.existing_faces);
+}
+
+/// Leaves the incoming font out. An opened one is still shown, from the file the library has.
+fn skip(report: &mut Report, clash: Clash) {
+    report.skipped += 1;
+    if report.opened {
+        report.select.extend(clash.existing_faces);
+    }
 }
 
 /// Whether `a` and `b` are the same file.
@@ -547,8 +675,8 @@ fn day_stamp(at: DateTime) -> String {
 
 /// Takes in the result of a copy: the collection or tag gets the fonts, so does the day's import
 /// collection when the settings ask for one, the fonts are queued for activation when the
-/// settings say so, the fonts the user chose to use from the library are selected, and the note
-/// says what happened.
+/// settings say so, the fonts the user chose to use from the library are selected, opened fonts
+/// are queued to be shown, and the note says what happened.
 fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: Report) {
     if report.replaced || report.reread {
         library.service.rescan();
@@ -569,19 +697,14 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     if prefs.activate {
         library.import.activate.extend(report.faces.iter().copied());
     }
-    let mut keys: Vec<FamilyKey> = Vec::new();
-    for id in &report.select {
-        if let Some(family) = library.snapshot.face(*id).and_then(|face| library.snapshot.family_of(face))
-            && !keys.contains(&family.key)
-        {
-            keys.push(family.key.clone());
-        }
-    }
-    if let Some(lead) = keys.first().cloned() {
-        if !matches!(library.place, Place::Library(_)) {
-            library.place = Place::Library(View::All);
-        }
-        library.selection = Selection::new(keys, Some(lead.clone()), Some(lead));
+    if report.opened {
+        // The library leaves the system's private fonts out: waiting for one would hold the others back.
+        let snapshot = library.service.snapshot();
+        let shown = |id: &FaceId| !report.select.contains(id) || snapshot.face(*id).is_some();
+        library.import.show.extend(report.faces.iter().chain(&report.select).copied().filter(shown));
+        show_read(library);
+    } else {
+        select(library, &report.select);
     }
     let quiet = !prefs.report && !report.missing && report.failed.is_empty() && report.unreadable == 0;
     if quiet {

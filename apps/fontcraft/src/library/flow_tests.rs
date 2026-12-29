@@ -26,7 +26,7 @@ use craft::ui::shell::{AppShell, WindowDialogs};
 use craft::ui::testing::{Fixture, Room, pointer};
 use craft_font_activation::{Fake, OsError};
 use craft_font_library::{FamilyKey, Grouping, MarksStore, Standing, View};
-use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
+use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, NOTO_EMOJI_REGULAR, UBUNTU_LIGHT};
 use skrifa::MetadataProvider as _;
 use skrifa::raw::TableProvider as _;
 
@@ -3315,6 +3315,66 @@ fn importing_a_font_already_in_the_standard_folder_asks_and_skip_leaves_the_fold
     assert!(!on_screen(&fx, "Fonts Already in the Library"), "the dialog is closed");
     assert!(on_screen(&fx, "1 font skipped."), "the note says the font was skipped: {:?}", seen(&fx));
     assert_eq!(before(&fonts.0), was, "the standard folder is unchanged");
+}
+
+/// #27: a font opened from the file manager is copied in unless the library or the system has it, and shows selected
+/// whatever the list was narrowed to. Opening a file the library reads asks nothing.
+#[test]
+fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_when_it_is_new() {
+    #[derive(Clone, Copy, Debug)]
+    enum From {
+        Outside,
+        /// From outside, with "skip" for the fonts the library has.
+        Skipped,
+        Library,
+        System,
+    }
+    for (from, name, bytes, family, copies) in [
+        (From::Outside, "egui-icons.ttf", EGUI_ICONS, None, 1),
+        (From::Outside, "Same Hack.ttf", HACK_REGULAR, Some("Hack"), 0),
+        (From::Skipped, "Same Hack.ttf", HACK_REGULAR, Some("Hack"), 0),
+        (From::Library, "Hack-Regular.ttf", HACK_REGULAR, Some("Hack"), 0),
+        (From::System, "Emoji.ttf", NOTO_EMOJI_REGULAR, None, 0),
+    ] {
+        let (fonts, ledger, outside, system) =
+            (temp_folder("open"), temp_folder("open-ledger"), temp_folder("open-from"), temp_folder("open-system"));
+        let prefs = settings();
+        prefs.lock().update(|prefs| {
+            prefs.library.standard_folder = Some(fonts.0.clone());
+            prefs.import.in_library =
+                if matches!(from, From::Skipped) { crate::prefs::InLibrary::Skip } else { crate::prefs::InLibrary::UseExisting };
+            prefs.import.in_library_silent = !matches!(from, From::Library | From::System);
+        });
+        let opened = match from {
+            From::Outside | From::Skipped => &outside,
+            From::Library => &fonts,
+            From::System => &system,
+        };
+        let opened = opened.0.join(name);
+        std::fs::write(&opened, bytes).expect("a font is written");
+        let installed = if matches!(from, From::System) { vec![opened.clone()] } else { Vec::new() };
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), installed, prefs);
+        let files = || std::fs::read_dir(&fonts.0).expect("listed").count();
+        let before = files();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.search = "ubuntu".to_owned();
+            library.place = Place::Library(View::Favourites);
+            library.ask(Action::OpenFonts(vec![opened]));
+        }
+        settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+
+        assert!(!on_screen(&fx, "Fonts Already in the Library"), "{from:?} {name}: nothing is asked");
+        assert_eq!(files(), before + copies, "{from:?} {name}: files in the library's folder");
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let selected: Vec<FamilyKey> = library.selection.items.to_vec();
+        let [key] = selected.as_slice() else { panic!("{from:?} {name}: one family is selected, not {selected:?}") };
+        let shown = library.snapshot.family(key).map(|family| family.name.to_string()).expect("the family is in the library");
+        assert!(names(library).contains(&shown), "{from:?} {name}: the list shows {shown}");
+        assert!(family.is_none_or(|family| shown == family), "{from:?} {name}: {shown}");
+    }
 }
 
 #[test]
