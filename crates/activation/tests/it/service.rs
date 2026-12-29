@@ -1023,6 +1023,45 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
     }
 }
 
+/// #185: turning off a changed file that waits, or its folder, leaves alone the copy of its earlier
+/// font asked for from another folder, whether that copy waits for an answer or for its folder.
+#[test]
+fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
+    for (offline, whole_folder) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("offline: {offline}, whole folder: {whole_folder}");
+        let mut setup = Setup::new("svc-off-other-folder");
+        let version = edited(HACK_REGULAR);
+        let entry = setup.font("Hack-Library.ttf", &version);
+        let old = entry.faces[0].id;
+        let other = setup.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let copy = other.join("Copy.ttf");
+        std::fs::write(&copy, &version).unwrap();
+        let copied = read_file(&copy).unwrap();
+        setup.installed.push(setup.root.join("system").join("Hack-Regular.ttf"));
+        let service = setup.start(vec![entry, copied.clone()], &Arc::new(Fake::default()));
+        run(&service, Request::Activate(vec![old]));
+        assert_eq!(service.state().face(old), &FaceState::Active, "{name}");
+
+        // The same font is installed only now, so both files have a question to answer.
+        setup.install("Hack-Regular.ttf", HACK_REGULAR);
+        run(&service, Request::CheckInstalled);
+        let changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+        let new = changed.faces[0].id;
+        let status = Status { progress: None, unavailable: if offline { vec![other] } else { Vec::new() } };
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), status));
+        run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
+        assert_eq!(service.state().face(new), &FaceState::Pending, "{name}");
+        let waits = if offline { FaceState::Waiting(Waiting::Offline) } else { FaceState::Pending };
+        assert_eq!(service.state().face(old), &waits, "{name}");
+
+        run(&service, if whole_folder { Request::DeactivateFolder(setup.library.clone()) } else { Request::Deactivate(vec![new]) });
+        assert_eq!(service.state().face(new), &FaceState::Inactive, "{name}");
+        assert_eq!(service.state().face(old), &waits, "{name}");
+        assert!(setup.ledger().wants(old), "{name}");
+    }
+}
+
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
 #[test]
 fn quitting_while_an_activation_waits_for_a_scan_deactivates_every_font() {

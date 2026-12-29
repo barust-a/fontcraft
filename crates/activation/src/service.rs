@@ -948,7 +948,7 @@ impl Worker {
                 self.deactivate_all();
             }
             Request::DeactivateFolder(folder) => {
-                let faces = in_folder(&self.wanted_paths(), &folder);
+                let faces = self.wanted_in(&folder);
                 self.deactivate(&faces);
             }
             Request::Resolve(answers) => self.resolve(answers),
@@ -1420,10 +1420,12 @@ impl Worker {
         self.changed_faces().filter(|&(old, new, path)| faces.contains(&new) && !self.wanted_from_another(old, path)).map(|(old, ..)| old).collect()
     }
 
-    /// Whether `face` is active from a file other than the one at `path`, or waits to be.
+    /// Whether `face` is active from a file other than the one at `path`, or waits to be: for an
+    /// answer, or for an unavailable folder.
     fn wanted_from_another(&self, face: FaceId, path: &Path) -> bool {
         let active = self.journal.ledger().files.iter().any(|f| f.state == FileState::Active && f.path != path && f.faces.contains(&face));
-        active || self.held.iter().any(|c| c.entry.key.path != path && c.wanted.contains(&face))
+        let offline = self.notes.get(&face) == Some(&FaceState::Waiting(Waiting::Offline));
+        active || offline || self.held.iter().any(|c| c.entry.key.path != path && c.wanted.contains(&face))
     }
 
     /// Each wanted face whose file changed and waits or was refused, with the face now in its
@@ -1431,6 +1433,13 @@ impl Worker {
     fn changed_faces(&self) -> impl Iterator<Item = (FaceId, FaceId, &Path)> {
         let held = self.held.iter().flat_map(|c| c.moves.iter().map(|&(old, new)| (old, new, c.entry.key.path.as_path())));
         held.chain(self.refused_changes.iter().map(|(&old, refused)| (old, refused.face, refused.key.path.as_path())))
+    }
+
+    /// The faces that turning off `folder` turns off: the wanted ones of its files, and those now in
+    /// its changed files.
+    fn wanted_in(&self, folder: &Path) -> Vec<FaceId> {
+        let changed = self.changed_faces().filter(|(.., path)| path.starts_with(folder)).map(|(_, new, _)| new);
+        in_folder(&self.wanted_paths(), folder).into_iter().chain(changed).collect()
     }
 
     fn deactivate_all(&mut self) {
@@ -2051,7 +2060,7 @@ impl Worker {
                 files.entry(face).or_insert(&f.path);
             }
         }
-        for (face, _, path) in self.changed_faces() {
+        for (face, _, path) in self.changed_faces().filter(|&(face, _, path)| !self.wanted_from_another(face, path)) {
             files.entry(face).or_insert(path);
         }
         ledger
@@ -2075,8 +2084,7 @@ impl Worker {
         let registered = registered_faces(ledger);
         let mut pending = pending.clone();
         if !folders.is_empty() {
-            let paths = self.wanted_paths();
-            pending.extend(folders.iter().flat_map(|folder| in_folder(&paths, folder)));
+            pending.extend(folders.iter().flat_map(|folder| self.wanted_in(folder)));
         }
         let ids: HashSet<FaceId> =
             wanted.iter().chain(&registered).chain(self.notes.keys()).chain(&pending).chain(&self.installed).copied().collect();
