@@ -234,8 +234,9 @@ const MARGIN: f32 = 48.0;
 const RULE_WIDTH: f32 = 0.5;
 /// The waterfall's sizes, smallest first; the page takes as many as fit.
 const WATERFALL: [f32; 12] = [8.0, 9.0, 10.0, 12.0, 14.0, 18.0, 24.0, 30.0, 36.0, 48.0, 60.0, 72.0];
-/// Room for the size beside each waterfall line.
+/// Room for the size beside each waterfall line, and the size's own size.
 const SIZE_COLUMN: f32 = 34.0;
+const SIZE_LABEL: f32 = 7.0;
 /// The glyph grid's cells: the narrowest a cell may be, as a multiple of the glyphs' size and in
 /// points; the height of a glyph's box, as a multiple of the glyphs' size; and the room between a
 /// glyph's box and its cell's edges and code point.
@@ -825,9 +826,19 @@ impl Layout {
         self.draw(&line, self.right() - line.width, y, color);
     }
 
-    /// Draws `points`, the size of the waterfall's line at the baseline `y`, in the column beside it.
-    fn size_label(&mut self, y: f32, points: &str, own: usize) {
-        self.label_in(7.0, y, (MARGIN, SIZE_COLUMN - 2.0), points, MUTED, own);
+    /// Draws as much of `passage` as fits, in whole words with `words`, as a line of the waterfall
+    /// with its baseline at `y` in the span of a start and a width: `points`, its size, small in a
+    /// column at the side the passage reads from, then the line. The size is never set in the font,
+    /// which may lack digits, nor at the line's size, which may leave it no room.
+    fn size_line(&mut self, y: f32, points: &str, passage: &Passage<'_>, words: bool, (x, room): (f32, f32)) {
+        let (own, room) = (passage.faces.first().map_or(0, |(_, face)| *face), room - SIZE_COLUMN);
+        let cut = if words { self.cut_words(passage, room) } else { self.cut(passage, room) };
+        let line = self.line(passage, cut);
+        let label = self.label_passage(SIZE_LABEL, points, own);
+        let label = self.elided(&label, SIZE_COLUMN - 2.0);
+        let (label_x, line_x) = if passage.rtl { (x + room + SIZE_COLUMN - label.width, x) } else { (x, x + SIZE_COLUMN) };
+        self.draw(&label, label_x, y, MUTED);
+        self.sample(&line, y, (line_x, room), INK);
     }
 
     /// The footer of page `at` of `count`, from 0: a rule where the sheet has one, the title, cut to
@@ -1140,10 +1151,7 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
         }
         let baseline = y + used + out.faces[shown].above(size);
         let points = words.print_points.fill(&[("size", &format.integer(size as i64))]);
-        out.size_label(baseline, &points, shown);
-        let line = out.passage(shown, size, sample);
-        let line = out.line(&line, out.cut(&line, room - SIZE_COLUMN));
-        out.sample(&line, baseline, (MARGIN + SIZE_COLUMN, room - SIZE_COLUMN), INK);
+        out.size_line(baseline, &points, &out.passage(shown, size, sample), false, (MARGIN, room));
         used += step;
     }
     y += used + 14.0;
@@ -1480,22 +1488,12 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
         let by_name = !options.waterfall_sample && draws_all(&out.faces[0], &name);
         // A font that can't draw its own name shows the sample instead.
         let reads = if options.waterfall_sample { look.sample.as_str() } else { readable_sample(&out.faces[0], look) };
+        // The name of a font for a script that reads right to left stands where its sample would.
+        let (reads, rtl) = (if by_name { name.as_str() } else { reads }, reads_rtl(reads));
         for size in &kept {
             let width = if beside && *size <= SMALL_SIZE { column } else { room };
             let baseline = y + out.faces[0].above(*size);
-            let points = size_text(format, *size);
-            let named = format!("{name} {}", words.print_points.fill(&[("size", &points)]).replace(' ', ""));
-            let named = (by_name && draws_all(&out.faces[0], &named)).then(|| out.whole(&out.passage(0, *size, &named)));
-            if let Some(line) = named.filter(|line| line.width <= width) {
-                out.sample(&line, baseline, (MARGIN, width), INK);
-            } else {
-                // The size beside the line, which reads the sample or as much of the name as fits.
-                let span = (MARGIN + SIZE_COLUMN, width - SIZE_COLUMN);
-                let line = out.passage(0, *size, if by_name { name.as_str() } else { reads });
-                let line = out.line(&line, out.cut_words(&line, span.1));
-                out.size_label(baseline, &points, 0);
-                out.sample(&line, baseline, span, INK);
-            }
+            out.size_line(baseline, &size_text(format, *size), &out.directed(0, *size, reads, rtl), true, (MARGIN, width));
             y += out.faces[0].line(*size);
             if beside && *size <= SMALL_SIZE && kept.iter().all(|next| next <= size || *next > SMALL_SIZE) {
                 // The running text beside the small sizes, as much of it as their height holds.
@@ -1940,7 +1938,8 @@ mod tests {
     }
 
     /// A label in a language that reads right to left stands where every other language's does: at
-    /// its line's start, clear of the sample beside it and of the rule after a heading.
+    /// its line's start, clear of the rule after a heading. Only a size goes with the line it
+    /// stands beside, which reads right to left here: it is in its column at the right.
     #[test]
     fn right_to_left_interface_labels_keep_their_place() {
         let hebrew = |word: &str| craft::ui::runtime::env::Label::from(format!("\u{5e7}\u{5d5} {word}"));
@@ -1967,9 +1966,11 @@ mod tests {
         for layout in layouts {
             let labels: Vec<_> = placed(&layout, layout.label).into_iter().filter(|(text, ..)| text.contains('\u{5e7}')).collect();
             assert!(!labels.is_empty(), "the sheet has labels in the language");
-            assert!(labels.iter().all(|(_, left, _)| (left - MARGIN).abs() < 0.1), "each starts at the margin: {labels:?}");
-            let sizes = labels.iter().filter(|(text, ..)| text.contains('\u{5f3}') && !text.contains('\u{b7}'));
-            assert!(sizes.clone().all(|(_, _, right)| *right <= MARGIN + SIZE_COLUMN), "a size stays in its column: {labels:?}");
+            let is_size = |text: &str| text.contains('\u{5f3}') && !text.contains('\u{b7}');
+            let (sizes, others): (Vec<_>, Vec<_>) = labels.iter().partition(|(text, ..)| is_size(text));
+            assert!(others.iter().all(|(_, left, _)| (left - MARGIN).abs() < 0.1), "each starts at the margin: {others:?}");
+            let column = layout.right() - SIZE_COLUMN;
+            assert!(sizes.iter().all(|(_, left, right)| *left >= column && *right <= layout.right() + 0.1), "a size stays in its column: {sizes:?}");
             for item in layout.pages.iter().flatten() {
                 let Item::Text { face, y: baseline, text, .. } = item else { continue };
                 let Some((_, _, end)) = labels.iter().find(|(label, ..)| *face == layout.label && label == text) else { continue };
@@ -2218,6 +2219,43 @@ mod tests {
             assert!(shown.iter().any(|(size, text)| *size == 30.0 && text == own), "the waterfall shows a sample the font draws: {shown:?}");
             assert!(shown.iter().all(|(_, text)| !text.contains("Hack") && !text.contains("Lorem")), "no name or placeholder: {shown:?}");
             assert!(shown.iter().any(|(size, text)| *size == 9.0 && text.contains(own)), "the running text is one the font draws: {shown:?}");
+        }
+    }
+
+    /// The size of every waterfall line, also of one the font's own digits would fit on, is a small
+    /// label at one edge of the page with the line beside it: at the left, or at the right where the
+    /// font's sample reads right to left.
+    #[test]
+    fn every_waterfall_line_has_its_size_small_beside_it() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        for (sample, rtl) in [("Quick brown fox", false), (arabic, true)] {
+            for waterfall_sample in [true, false] {
+                let sizes = vec![7.0, 31.0, 61.0];
+                let options =
+                    SheetPrefs { sizes: sizes.clone(), waterfall_sample, sample: false, characters: false, running: false, ..SheetPrefs::default() };
+                let look = PageLook { options, sample: sample.to_owned(), ..PageLook::default() };
+                let style = face("Regular", HACK_REGULAR);
+                let mut sheet = sheet(Content::Page(style.clone(), look.clone()));
+                sheet.labels = vec![face("", HACK_REGULAR)];
+                let layout = page_layout(&sheet, &style, &look).expect("the sheet is laid out");
+                let shown = set_in_font(&layout);
+                assert!(shown.iter().all(|(_, text)| !text.contains(char::is_numeric)), "no size is set in the font: {shown:?}");
+                let labels = placed(&layout, layout.label);
+                let lines: Vec<_> = placed(&layout, 0).into_iter().rev().take(sizes.len()).collect();
+                assert_eq!(shown.len(), sizes.len(), "a line at each size: {shown:?}");
+                for (size, (text, left, right)) in sizes.iter().rev().zip(&lines) {
+                    let label = labels.iter().find(|(text, ..)| *text == size.to_string());
+                    let (_, start, end) = label.unwrap_or_else(|| panic!("{size} has its label: {labels:?}"));
+                    if rtl {
+                        assert!(near(*end, layout.right()) && right < start, "{text:?} ends left of its size at the right margin");
+                    } else {
+                        assert!(near(*start, MARGIN) && end < left, "{text:?} starts right of its size at the left margin");
+                    }
+                }
+                let edge = |line: &(String, f32, f32)| if rtl { line.2 } else { line.1 };
+                assert!(lines.iter().all(|line| near(edge(line), edge(&lines[0]))), "the lines share an edge: {lines:?}");
+            }
         }
     }
 
