@@ -652,6 +652,14 @@ fn waiting_by_file(queue: &VecDeque<Request>) -> HashSet<FaceId> {
     named
 }
 
+/// A file whose changed content a check refused, for one wanted face.
+struct RefusedChange {
+    /// The file as it was read.
+    key: FileKey,
+    /// The face that stands for the wanted one now.
+    face: FaceId,
+}
+
 /// A file to register for some requested faces.
 struct Candidate {
     entry: Arc<FileEntry>,
@@ -734,9 +742,9 @@ struct Worker {
     not_found: Vec<FaceId>,
     /// See [`ActivationState::file_gone`].
     file_gone: HashSet<FaceId>,
-    /// Wanted faces whose file changed to content a check refused, with that file as it was read:
-    /// they are tried again once their face is in the library in another file or version.
-    refused_changes: HashMap<FaceId, FileKey>,
+    /// Wanted faces whose file changed to content a check refused: they are tried again once
+    /// their face is in the library in another file or version.
+    refused_changes: HashMap<FaceId, RefusedChange>,
     /// The version strings of the open decision.
     versions: HashMap<(PathBuf, FaceId), String>,
     /// The files of the last [`Request::Leaving`].
@@ -1136,17 +1144,17 @@ impl Worker {
     /// except faces active from another file, which stay as they are, and faces a change of its
     /// content moved: those stay wanted, refused, until their file changes again.
     fn refuse(&mut self, c: &Candidate, state: &FaceState, unwant: &mut Vec<FaceId>) {
-        let old: HashSet<FaceId> = c.old_faces().collect();
+        let old: HashMap<FaceId, FaceId> = c.moves.iter().copied().collect();
         let registered = registered_faces(self.journal.ledger());
         for face in c.wanted.iter().copied().filter(|face| !registered.contains(face)) {
             self.notes.insert(face, state.clone());
-            if !old.contains(&face) {
+            if !old.contains_key(&face) {
                 unwant.push(face);
             }
         }
-        for face in old {
+        for (face, new) in old {
             self.notes.insert(face, state.clone());
-            self.refused_changes.insert(face, c.entry.key.clone());
+            self.refused_changes.insert(face, RefusedChange { key: c.entry.key.clone(), face: new });
         }
     }
 
@@ -1372,6 +1380,7 @@ impl Worker {
 
     fn deactivate(&mut self, faces: &[FaceId]) {
         let faces: HashSet<FaceId> = faces.iter().copied().collect();
+        let faces: HashSet<FaceId> = self.stood_for(&faces).into_iter().chain(faces).collect();
         self.notes.retain(|face, state| !faces.contains(face) || *state == FaceState::Installed);
         let mut held_changed = false;
         for c in &mut self.held {
@@ -1402,6 +1411,26 @@ impl Worker {
                 self.hold_again(held);
             }
         }
+    }
+
+    /// The wanted faces that those of `faces` replaced in a changed file that waits or was
+    /// refused: they would come back with the file's earlier content. One active from another
+    /// file, or waiting to be, stays so.
+    fn stood_for(&self, faces: &HashSet<FaceId>) -> Vec<FaceId> {
+        self.changed_faces().filter(|&(old, new, path)| faces.contains(&new) && !self.wanted_from_another(old, path)).map(|(old, ..)| old).collect()
+    }
+
+    /// Whether `face` is active from a file other than the one at `path`, or waits to be.
+    fn wanted_from_another(&self, face: FaceId, path: &Path) -> bool {
+        let active = self.journal.ledger().files.iter().any(|f| f.state == FileState::Active && f.path != path && f.faces.contains(&face));
+        active || self.held.iter().any(|c| c.entry.key.path != path && c.wanted.contains(&face))
+    }
+
+    /// Each wanted face whose file changed and waits or was refused, with the face now in its
+    /// place and the file.
+    fn changed_faces(&self) -> impl Iterator<Item = (FaceId, FaceId, &Path)> {
+        let held = self.held.iter().flat_map(|c| c.moves.iter().map(|&(old, new)| (old, new, c.entry.key.path.as_path())));
+        held.chain(self.refused_changes.iter().map(|(&old, refused)| (old, refused.face, refused.key.path.as_path())))
     }
 
     fn deactivate_all(&mut self) {
@@ -1517,7 +1546,7 @@ impl Worker {
                 return false;
             }
             let now = snapshot.face(*face).and_then(|record| snapshot.preferred(record)).map(|(entry, _)| &entry.key);
-            let again = now.is_some_and(|key| key != refused);
+            let again = now.is_some_and(|key| *key != refused.key);
             if again {
                 notes.remove(face);
             }
@@ -2013,7 +2042,7 @@ impl Worker {
     }
 
     /// The file of each wanted face: the registered one, the remembered one of an unavailable
-    /// folder, or its preferred copy.
+    /// folder, the changed one that waits or was refused, or its preferred copy.
     fn wanted_paths(&self) -> HashMap<FaceId, PathBuf> {
         let ledger = self.journal.ledger();
         let mut files: HashMap<FaceId, &Path> = HashMap::new();
@@ -2021,6 +2050,9 @@ impl Worker {
             for &face in &f.faces {
                 files.entry(face).or_insert(&f.path);
             }
+        }
+        for (face, _, path) in self.changed_faces() {
+            files.entry(face).or_insert(path);
         }
         ledger
             .intents

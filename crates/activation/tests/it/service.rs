@@ -112,12 +112,17 @@ fn registrations(os: &Fake) -> usize {
 /// `font` with one byte of its `glyf` table changed and the table's checksum updated, as a font
 /// editor saves it: a different face with the same names.
 fn edited(font: &[u8]) -> Vec<u8> {
+    edited_at(font, 2)
+}
+
+/// [`edited`] with the byte changed at `1 / part` of the table, so two versions can differ.
+fn edited_at(font: &[u8], part: usize) -> Vec<u8> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let mut font = font.to_vec();
     let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
     let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"glyf").unwrap();
     let (offset, len) = (be32(&font, record + 8) as usize, be32(&font, record + 12) as usize);
-    font[offset + len / 2] ^= 1;
+    font[offset + len / part] ^= 1;
     let mut table = font[offset..offset + len].to_vec();
     table.resize(len.next_multiple_of(4), 0);
     let sum = table.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(be32(w, 0)));
@@ -950,6 +955,72 @@ fn a_deactivation_shows_before_the_files_left_in_a_question_are_checked_again() 
     assert_eq!(state.face(left), &FaceState::Pending);
     let questions = &state.decision.as_ref().expect("the other question stays open").conflicts.faces;
     assert!(questions.iter().all(|finding| finding.face == left), "{questions:?}");
+}
+
+/// #185: a font turned off while its changed file waits for an answer, or was refused, stays off
+/// once the file is restored. One asked for from a copy is not that file's, so it stays wanted.
+#[test]
+fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_restored() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Off {
+        New,
+        Old,
+        Folder,
+    }
+    for refused in [false, true] {
+        for (off, from_copy) in [(Off::New, false), (Off::Old, false), (Off::Folder, false), (Off::New, true)] {
+            let name = format!("{off:?} turned off, refused: {refused}, asked for from a copy: {from_copy}");
+            let mut setup = Setup::new("svc-off-changed");
+            setup.install("Hack-Regular.ttf", HACK_REGULAR);
+            let version = edited(HACK_REGULAR);
+            let entry = setup.font("Hack-Library.ttf", &version);
+            let (old, path) = (entry.faces[0].id, entry.key.path.clone());
+            let os = Arc::new(Fake::default());
+            let service = setup.start(vec![entry], &os);
+            let change = |files| run(&service, Request::LibraryChanged(setup.snapshot(files), setup.status(false)));
+            let answer_all = || {
+                let decision = service.state().decision.clone().expect("a decision");
+                let anyway = |f: &Finding| Resolution::Finding { path: f.path.clone(), face: f.face, answer: Answer::ActivateAnyway };
+                let answers = decision.conflicts.faces.iter().map(anyway).collect();
+                run(&service, Request::Resolve(Answers { decision: decision.id, answers }));
+            };
+            run(&service, Request::Activate(vec![old]));
+            answer_all();
+            assert_eq!(os.registered(), [session(&path)].into(), "{name}");
+
+            let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+            if refused {
+                changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+            }
+            let new = changed.faces[0].id;
+            change(vec![changed.clone()]);
+            let state = service.state().face(new).clone();
+            assert!(if refused { matches!(state, FaceState::Blocked(_)) } else { state == FaceState::Pending }, "{name}: {state:?}");
+            let copy = setup.library.join("Copy.ttf");
+            let mut others = Vec::new();
+            if from_copy {
+                others.push(setup.font("Copy.ttf", &version));
+                change([vec![changed], others.clone()].concat());
+                run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
+            }
+
+            run(
+                &service,
+                match off {
+                    Off::New => Request::Deactivate(vec![new]),
+                    Off::Old => Request::Deactivate(vec![old]),
+                    Off::Folder => Request::DeactivateFolder(setup.library.clone()),
+                },
+            );
+            if off == Off::New || !refused {
+                assert_eq!(service.state().face(new), &FaceState::Inactive, "{name}");
+            }
+            change([vec![setup.font("Hack-Library.ttf", &version)], others].concat());
+            let registered: BTreeSet<Artifact> = if from_copy { [session(&copy)].into() } else { BTreeSet::new() };
+            assert_eq!(os.registered(), registered, "{name}");
+            assert_eq!(setup.ledger().wants(old), from_copy, "{name}");
+        }
+    }
 }
 
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
