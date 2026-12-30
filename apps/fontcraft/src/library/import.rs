@@ -151,12 +151,11 @@ struct Plan {
     /// The import folder (the standard folder, else the app's own), the only place Replace may
     /// write in; it differs from `folder` for a drop onto a library folder.
     import_folder: Option<PathBuf>,
-    mark: Option<Mark>,
+    /// What was asked for, to start again with when a folder has to be chosen first.
+    batch: Batch,
     fresh: Vec<Incoming>,
     clashes: Vec<Clash>,
     unreadable: usize,
-    ignored: usize,
-    opened: bool,
 }
 
 impl Plan {
@@ -165,6 +164,17 @@ impl Plan {
     /// whatever folder the fonts are dropped on, nor over a different font of the same name.
     fn can_replace(&self) -> bool {
         self.clashes.iter().any(|clash| clash.replaceable(self.import_folder.as_deref()))
+    }
+
+    /// Whether `answer` puts a new file in the folder.
+    fn adds_files(&self, answer: Answer) -> bool {
+        let adds = |clash: &Clash| match answer.other {
+            _ if clash.same_place => answer.same == SamePlace::Copy,
+            InLibrary::Duplicate => true,
+            InLibrary::Replace => !clash.same_font,
+            InLibrary::Skip | InLibrary::UseExisting => false,
+        };
+        !self.fresh.is_empty() || self.clashes.iter().any(adds)
     }
 }
 
@@ -283,21 +293,22 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
             _ => library.import.waiting = None,
         }
     }
+    let mut answered = None;
     if let Some(running) = &library.import.running {
         match running.try_recv() {
             Ok(Done::Checked(plan)) => {
                 library.import.running = None;
                 let prefs = library.settings.lock().get().import.clone();
                 // Opening the very file the library reads copies nothing and asks nothing.
-                let same = if plan.opened { SamePlace::UseExisting } else { prefs.same_place };
+                let same = if plan.batch.opened { SamePlace::UseExisting } else { prefs.same_place };
                 let answer = Answer { same, other: prefs.in_library };
-                let ask_same = !plan.opened && !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
+                let ask_same = !plan.batch.opened && !prefs.same_place_silent && plan.clashes.iter().any(|clash| clash.same_place);
                 let ask_other = !prefs.in_library_silent && plan.clashes.iter().any(|clash| !clash.same_place);
                 if ask_same || ask_other {
                     dialogs.open(ClashDialog::new(&plan, words, format, answer, (ask_same, ask_other)));
                     library.import.asking = Some(plan);
                 } else {
-                    copy(library, host, plan, answer);
+                    answered = Some((plan, answer));
                 }
             }
             Ok(Done::Copied(report)) => {
@@ -313,7 +324,15 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
         && let Some(plan) = library.import.asking.take()
         && let DialogResult::Ok(answer) = result
     {
-        copy(library, host, plan, answer);
+        answered = Some((plan, answer));
+    }
+    if let Some((plan, answer)) = answered {
+        // Opened fonts were checked without the import folder: those the library has need none.
+        if plan.batch.opened && plan.adds_files(answer) && library.ready_import_folder().is_none() {
+            ask_for_folder(library, dialogs, words, cancel, plan.batch);
+        } else {
+            copy(library, host, plan, answer);
+        }
     }
     activate_read(library);
     show_read(library);
@@ -322,6 +341,7 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
     {
         let folder = match &batch.into {
             Some(folder) => Some(folder.clone()),
+            None if batch.opened => Some(library.import_folder().unwrap_or_default()),
             None => library.ready_import_folder(),
         };
         match folder {
@@ -329,19 +349,24 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
                 let import_folder = library.import_folder();
                 check(library, host, batch, folder, import_folder);
             }
-            // The app's own folder couldn't be made; the problem says why.
-            None if library.import.default_folder.is_some() => {}
-            None => {
-                let prompt = StandardPrompt::custom(words.import_folder_question.clone())
-                    .title(words.import_folder_title.clone())
-                    .paragraph(words.import_folder_note.clone())
-                    .button(PromptChoice::Proceed, words.import_choose_folder.clone())
-                    .button(PromptChoice::Cancel, cancel.clone());
-                library.import.prompt = Some(dialogs.open(prompt));
-                library.import.waiting = Some(batch);
-            }
+            None => ask_for_folder(library, dialogs, words, cancel, batch),
         }
     }
+}
+
+/// Asks for a standard folder for `batch`, which waits for it.
+fn ask_for_folder(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, batch: Batch) {
+    if library.import.default_folder.is_some() {
+        // The app's own folder couldn't be made; the problem says why.
+        return;
+    }
+    let prompt = StandardPrompt::custom(words.import_folder_question.clone())
+        .title(words.import_folder_title.clone())
+        .paragraph(words.import_folder_note.clone())
+        .button(PromptChoice::Proceed, words.import_choose_folder.clone())
+        .button(PromptChoice::Cancel, cancel.clone());
+    library.import.prompt = Some(dialogs.open(prompt));
+    library.import.waiting = Some(batch);
 }
 
 /// Activates the imported faces the library has read by now; the others wait.
@@ -357,14 +382,20 @@ fn activate_read(library: &mut Library) {
     }
 }
 
-/// Shows the opened faces once the library has read them all: selected and scrolled to, in the
-/// folder they are in.
+/// Shows the opened faces once the library has looked for them all: selected and scrolled to, in
+/// the folder they are in. Those it leaves out, such as hidden or private fonts, are given up.
 fn show_read(library: &mut Library) {
+    let looking = library.service.rescanning();
+    let latest = library.service.snapshot();
     let read = |id: &FaceId| library.snapshot.face(*id).is_some();
-    if library.import.show.is_empty() || !library.import.show.iter().all(read) {
+    let awaited = |id: &FaceId| !read(id) && (looking || latest.face(*id).is_some());
+    if library.import.show.iter().any(awaited) {
         return;
     }
-    let faces = std::mem::take(&mut library.import.show);
+    let faces: Vec<FaceId> = std::mem::take(&mut library.import.show).into_iter().filter(read).collect();
+    if faces.is_empty() {
+        return;
+    }
     library.search.clear();
     library.clear_filters();
     library.show_unfit = true;
@@ -496,17 +527,9 @@ fn fonts_in(folder: &Path, keep_structure: bool) -> Vec<(PathBuf, PathBuf)> {
 
 /// The batch's files read and sorted: new to the library, already in it, or unreadable.
 fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Option<PathBuf>) -> Plan {
-    let mut plan = Plan {
-        folder,
-        import_folder,
-        mark: batch.mark,
-        fresh: Vec::new(),
-        clashes: Vec::new(),
-        unreadable: 0,
-        ignored: batch.ignored,
-        opened: batch.opened,
-    };
-    let mut files: Vec<(PathBuf, PathBuf)> = batch.files.into_iter().map(|file| (file, PathBuf::new())).collect();
+    let mut plan = Plan { folder, import_folder, fresh: Vec::new(), clashes: Vec::new(), unreadable: 0, batch };
+    let batch = &plan.batch;
+    let mut files: Vec<(PathBuf, PathBuf)> = batch.files.iter().cloned().map(|file| (file, PathBuf::new())).collect();
     for dropped in &batch.folders {
         files.extend(fonts_in(dropped, batch.keep_structure));
     }
@@ -520,7 +543,7 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
             plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: true, same_font: true });
             continue;
         }
-        let target = incoming.src.file_name().map(|name| plan.folder.join(&incoming.sub).join(name));
+        let target = incoming.src.file_name().map(|name| plan.folder.join(&incoming.sub).join(name)).filter(|target| target.is_absolute());
         match existing(snapshot, &entry.faces, &plan.folder, target.as_deref()) {
             Some((existing, existing_faces, same_font)) => {
                 plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: false, same_font })
@@ -580,19 +603,20 @@ fn existing(snapshot: &Snapshot, faces: &[ScannedFace], folder: &Path, target: O
 fn carry_out(plan: Plan, answer: Answer) -> Report {
     let mut report = Report {
         folder: plan.folder.clone(),
-        mark: plan.mark,
+        mark: plan.batch.mark,
         unreadable: plan.unreadable,
-        ignored: plan.ignored,
-        opened: plan.opened,
+        ignored: plan.batch.ignored,
+        opened: plan.batch.opened,
         ..Report::default()
     };
     let folder = &plan.folder;
-    if !folder.is_dir() {
-        report.missing = true;
-        return report;
-    }
+    let there = folder.is_dir();
     let import_folder = plan.import_folder.clone();
     let keep = |report: &mut Report, incoming: Incoming| {
+        if !there {
+            report.missing = true;
+            return;
+        }
         let into = folder.join(&incoming.sub);
         match std::fs::create_dir_all(&into)
             .and_then(|()| copy_file(&incoming.src, &into.join(incoming.src.file_name().unwrap_or_default()), || false))
@@ -669,7 +693,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// replaced the file.
 fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<bool> {
     let mut staging = target.as_os_str().to_owned();
-    staging.push(STAGING);
+    // Named for the process: opening a font can start a second FontCraft, copying the same name.
+    staging.push(format!(".{}{STAGING}", std::process::id()));
     let staging = PathBuf::from(staging);
     let result = std::fs::copy(src, &staging).and_then(|_| {
         if replace() {
@@ -693,7 +718,7 @@ fn day_stamp(at: DateTime) -> String {
 /// settings say so, the fonts the user chose to use from the library are selected, opened fonts
 /// are queued to be shown, and the note says what happened.
 fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: Report) {
-    if report.replaced || report.reread {
+    if report.replaced || report.reread || (report.opened && report.copied > 0) {
         library.service.rescan();
     }
     let prefs = library.settings.lock().get().import.clone();
@@ -716,10 +741,7 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
         library.repaint.request_repaint_after(ACTIVATES_WITHIN);
     }
     if report.opened {
-        // The library leaves the system's private fonts out: waiting for one would hold the others back.
-        let snapshot = library.service.snapshot();
-        let shown = |id: &FaceId| !report.select.contains(id) || snapshot.face(*id).is_some();
-        library.import.show.extend(report.faces.iter().chain(&report.select).copied().filter(shown));
+        library.import.show.extend(report.faces.iter().chain(&report.select).copied());
         show_read(library);
     } else {
         select(library, &report.select);
@@ -961,7 +983,7 @@ mod copy_tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::copy_file;
+    use super::{STAGING, copy_file};
     use crate::library::flow_tests::temp_folder;
 
     /// The names of the files in `folder`, each with what it holds.
@@ -995,6 +1017,21 @@ mod copy_tests {
             let holds: BTreeMap<String, String> = holds.into_iter().map(|(name, text)| (name.to_owned(), text.to_owned())).collect();
             assert_eq!(files(&to.0), holds, "{other:?}, replace {replace}");
         }
+    }
+
+    #[test]
+    fn a_copy_leaves_the_unfinished_copy_of_another_process_alone() {
+        let (from, to) = (temp_folder("import-two-from"), temp_folder("import-two-to"));
+        let (src, target) = (from.0.join("a.ttf"), to.0.join("a.ttf"));
+        std::fs::write(&src, "new").expect("the font is written");
+        // Process ids start at 1, so no import runs as 0.
+        for theirs in [format!("a.ttf{STAGING}"), format!("a.ttf.0{STAGING}")] {
+            std::fs::write(to.0.join(&theirs), "half").expect("the other copy is under way");
+        }
+        copy_file(&src, &target, || false).expect("the font is copied");
+        let holds = files(&to.0);
+        assert_eq!(holds.values().filter(|text| *text == "half").count(), 2, "{holds:?}");
+        assert_eq!(holds.get("a.ttf").map(String::as_str), Some("new"), "{holds:?}");
     }
 }
 
