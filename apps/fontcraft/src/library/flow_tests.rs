@@ -3506,14 +3506,18 @@ fn an_opened_font_the_library_has_is_shown_without_an_import_folder_and_a_new_on
         /// A file is in the place of the app's own folder, so it can't be made.
         Blocked,
     }
-    for (state, said) in [
-        (ImportFolder::None, "Choose a Standard Font Folder"),
-        (ImportFolder::Gone, "is missing, so nothing was imported."),
-        (ImportFolder::Blocked, "File exists"),
-    ] {
+    for (state, together) in
+        [ImportFolder::None, ImportFolder::Gone, ImportFolder::Blocked].into_iter().flat_map(|state| [(state, false), (state, true)])
+    {
         let (fonts, ledger, outside) = (temp_folder("open-no"), temp_folder("open-no-ledger"), temp_folder("open-no-from"));
+        let (gone, blocked) = (outside.0.join("Gone"), outside.0.join("Blocked"));
+        std::fs::write(&blocked, "a file").expect("a file is written");
+        let said = match state {
+            ImportFolder::None => "Choose a Standard Font Folder".to_owned(),
+            ImportFolder::Gone => "is missing, so nothing was imported.".to_owned(),
+            ImportFolder::Blocked => std::fs::create_dir_all(&blocked).expect_err("a file is there").to_string(),
+        };
         let prefs = settings();
-        let gone = outside.0.join("Gone");
         if matches!(state, ImportFolder::Gone) {
             prefs.lock().update(|prefs| prefs.library.standard_folder = Some(gone.clone()));
         }
@@ -3522,25 +3526,24 @@ fn an_opened_font_the_library_has_is_shown_without_an_import_folder_and_a_new_on
         std::fs::write(&new, EGUI_ICONS).expect("a font is written");
         let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
         if matches!(state, ImportFolder::Blocked) {
-            let blocked = outside.0.join("Blocked");
-            std::fs::write(&blocked, "a file").expect("a file is written");
             shared.borrow_mut().as_mut().expect("open").import.default_folder = Some(blocked);
         }
-        let open = |path: PathBuf| shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![path]));
-        let on_page = |fx: &Fixture| seen(fx).iter().any(|text| text.contains(said));
+        let open = |paths: Vec<PathBuf>| shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(paths));
+        let on_page = |fx: &Fixture| seen(fx).iter().any(|text| text.contains(&said));
 
-        open(known);
+        open(if together { vec![new.clone(), known] } else { vec![known] });
         settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
-        assert_eq!(shared.borrow().as_ref().expect("open").selection.items.len(), 1, "{state:?}: the known font is selected");
-        assert!(!on_page(&fx), "{state:?}: it needs no folder: {:?}", seen(&fx));
-
-        open(new);
+        assert_eq!(shared.borrow().as_ref().expect("open").selection.items.len(), 1, "{state:?}, together {together}: the known font is selected");
+        if !together {
+            assert!(!on_page(&fx), "{state:?}: it needs no folder: {:?}", seen(&fx));
+            open(vec![new]);
+        }
         let started = Instant::now();
         while !on_page(&fx) && started.elapsed() < READ_WAIT {
             std::thread::sleep(Duration::from_millis(50));
             fx.settle();
         }
-        assert!(on_page(&fx), "{state:?}: a new font needs the folder: {:?}", seen(&fx));
+        assert!(on_page(&fx), "{state:?}, together {together}: a new font needs the folder: {:?}", seen(&fx));
         assert!(!gone.exists(), "{state:?}: the folder that is gone is not made again");
     }
 }

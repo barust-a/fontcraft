@@ -138,6 +138,16 @@ impl Clash {
         !self.same_place && self.same_font && import_folder.is_some_and(|folder| self.existing.starts_with(folder))
     }
 
+    /// Whether `answer` puts a new file in the folder.
+    fn adds_file(&self, answer: Answer) -> bool {
+        match answer.other {
+            _ if self.same_place => answer.same == SamePlace::Copy,
+            InLibrary::Duplicate => true,
+            InLibrary::Replace => !self.same_font,
+            InLibrary::Skip | InLibrary::UseExisting => false,
+        }
+    }
+
     /// Whether `existing` is the file the import found there, and was answered about.
     fn unchanged(&self) -> bool {
         self.stamp.zip(Stamp::at(&self.existing)).is_some_and(|(found, now)| trash::unreplaced(found, now))
@@ -168,13 +178,19 @@ impl Plan {
 
     /// Whether `answer` puts a new file in the folder.
     fn adds_files(&self, answer: Answer) -> bool {
-        let adds = |clash: &Clash| match answer.other {
-            _ if clash.same_place => answer.same == SamePlace::Copy,
-            InLibrary::Duplicate => true,
-            InLibrary::Replace => !clash.same_font,
-            InLibrary::Skip | InLibrary::UseExisting => false,
-        };
-        !self.fresh.is_empty() || self.clashes.iter().any(adds)
+        !self.fresh.is_empty() || self.clashes.iter().any(|clash| clash.adds_file(answer))
+    }
+
+    /// Takes out the files `answer` puts in the folder, as a batch of their own, and leaves the
+    /// fonts the library has. Without any, it is the whole batch, to start again.
+    fn take_new(&mut self, answer: Answer) -> Batch {
+        let (new, known): (Vec<Clash>, Vec<Clash>) = std::mem::take(&mut self.clashes).into_iter().partition(|clash| clash.adds_file(answer));
+        self.clashes = known;
+        if self.clashes.is_empty() {
+            return self.batch.clone();
+        }
+        let incoming = std::mem::take(&mut self.fresh).into_iter().chain(new.into_iter().map(|clash| clash.incoming));
+        Batch { files: incoming.map(|incoming| incoming.src).collect(), ignored: 0, ..self.batch.clone() }
     }
 }
 
@@ -326,11 +342,13 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
     {
         answered = Some((plan, answer));
     }
-    if let Some((plan, answer)) = answered {
+    if let Some((mut plan, answer)) = answered {
         // Opened fonts were checked without the import folder: those the library has need none.
-        if plan.batch.opened && plan.adds_files(answer) && library.ready_import_folder().is_none() {
-            ask_for_folder(library, dialogs, words, cancel, plan.batch);
-        } else {
+        let no_folder = plan.batch.opened && plan.adds_files(answer) && library.ready_import_folder().is_none();
+        if no_folder {
+            ask_for_folder(library, dialogs, words, cancel, plan.take_new(answer));
+        }
+        if !no_folder || !plan.clashes.is_empty() {
             copy(library, host, plan, answer);
         }
     }
