@@ -3557,6 +3557,51 @@ fn an_opened_copy_shows_in_its_own_folder() {
     }
 }
 
+/// A second copy of an opened font shows in the folder it was copied to, once the library reads it.
+#[test]
+fn an_opened_font_copied_as_a_duplicate_shows_in_the_folder_of_the_copy() {
+    let (fonts, ledger, outside) = (temp_folder("open-twice"), temp_folder("open-twice-ledger"), temp_folder("open-twice-from"));
+    let first = outside.0.join("First");
+    std::fs::create_dir(&first).expect("a folder is made");
+    let opened = outside.0.join("Icons.ttf");
+    for path in [&first.join("Icons.ttf"), &opened] {
+        std::fs::write(path, EGUI_ICONS).expect("a font is written");
+    }
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.library.standard_folder = Some(fonts.0.clone());
+        prefs.import.in_library = crate::prefs::InLibrary::Duplicate;
+        prefs.import.in_library_silent = true;
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    shared.borrow_mut().as_mut().expect("open").add_folders(vec![first.clone()]);
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path.starts_with(&first)));
+
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![opened]));
+    settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+    assert!(fonts.0.join("Icons.ttf").exists(), "the font is copied");
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::Folder(fonts.0.clone())));
+}
+
+/// The library reads a hidden file through a link of another name: opening the file shows that font.
+#[cfg(unix)]
+#[test]
+fn an_opened_file_the_library_reads_under_another_name_is_only_shown() {
+    let (fonts, ledger) = (temp_folder("open-alias"), temp_folder("open-alias-ledger"));
+    let (hidden, alias) = (fonts.0.join(".Actual.ttf"), fonts.0.join("Alias.ttf"));
+    std::fs::write(&hidden, EGUI_ICONS).expect("a font is written");
+    std::os::unix::fs::symlink(&hidden, &alias).expect("the link is made");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path == alias));
+    let files = || std::fs::read_dir(&fonts.0).expect("listed").count();
+    let before = files();
+
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![hidden]));
+    settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+    assert!(!on_screen(&fx, "Fonts Already in the Library"), "nothing is asked");
+    assert_eq!(files(), before, "nothing is copied");
+}
+
 #[test]
 fn an_opened_font_the_library_has_is_shown_without_an_import_folder_and_a_new_one_asks_for_it() {
     #[derive(Clone, Copy, Debug)]

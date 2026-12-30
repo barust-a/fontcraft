@@ -63,7 +63,7 @@ pub struct State {
     activate: Vec<FaceId>,
     /// Opened faces to show once the library has read them.
     show: Vec<FaceId>,
-    /// The library's files the system asked the app to open, of the faces in `show`.
+    /// The library's files with the faces in `show` that were opened, copied or used for them.
     show_from: Vec<PathBuf>,
     /// The opened fonts shown last, while the list is as they were shown in.
     shown: Option<Shown>,
@@ -242,8 +242,8 @@ struct Report {
     faces: Vec<FaceId>,
     /// The faces already in the library that the user chose to use, to select.
     select: Vec<FaceId>,
-    /// The files of the library that were opened themselves.
-    existing_files: Vec<PathBuf>,
+    /// The library's files the fonts are in now: those opened, copied or used.
+    files: Vec<PathBuf>,
     opened: bool,
 }
 
@@ -423,7 +423,9 @@ fn show_read(library: &mut Library) {
     let latest = library.service.snapshot();
     let read = |id: &FaceId| library.snapshot.face(*id).is_some();
     let awaited = |id: &FaceId| !read(id) && (looking || latest.face(*id).is_some());
-    if library.import.show.iter().any(awaited) {
+    let lists = |snapshot: &Snapshot, path: &PathBuf| snapshot.files.iter().any(|file| file.key.path == *path);
+    let awaited_file = |path: &PathBuf| !lists(&library.snapshot, path) && (looking || lists(&latest, path));
+    if library.import.show.iter().any(awaited) || library.import.show_from.iter().any(awaited_file) {
         return;
     }
     let faces: Vec<FaceId> = std::mem::take(&mut library.import.show).into_iter().filter(read).collect();
@@ -481,8 +483,8 @@ fn categories_with_hidden(library: &Library, faces: &[FaceId]) -> Vec<String> {
     categories.into_iter().map(|(_, id)| id.to_owned()).collect()
 }
 
-/// The folder of the library that holds a file of each of `faces`; one with a file of `opened` first.
-fn folder_of_all(library: &Library, faces: &[FaceId], opened: &[PathBuf]) -> Option<PathBuf> {
+/// The folder of the library that holds a file of each of `faces`; one with one of `first` before others.
+fn folder_of_all(library: &Library, faces: &[FaceId], first: &[PathBuf]) -> Option<PathBuf> {
     let snapshot = &library.snapshot;
     let folders = |id: &FaceId| -> Vec<PathBuf> {
         let copies = snapshot.face(*id).map(|face| snapshot.copies(face)).unwrap_or_default();
@@ -491,7 +493,7 @@ fn folder_of_all(library: &Library, faces: &[FaceId], opened: &[PathBuf]) -> Opt
     };
     let mut found = folders(faces.first()?);
     found.retain(|folder| faces.iter().all(|id| folders(id).contains(folder)));
-    let at = found.iter().position(|folder| opened.iter().any(|file| file.parent() == Some(folder))).unwrap_or_default();
+    let at = found.iter().position(|folder| first.iter().any(|file| file.parent() == Some(folder))).unwrap_or_default();
     found.into_iter().nth(at)
 }
 
@@ -603,7 +605,7 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
             continue;
         };
         let incoming = Incoming { faces: entry.faces.iter().map(|face| face.id).collect(), src, sub };
-        if let Some((existing, existing_faces)) = read_from(snapshot, &incoming.src) {
+        if let Some((existing, existing_faces)) = read_from(snapshot, &incoming.src, &incoming.faces) {
             plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: true, same_font: true });
             continue;
         }
@@ -618,12 +620,16 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
     plan
 }
 
-/// The library's file `src` and its faces, when the library reads that very file.
-fn read_from(snapshot: &Snapshot, src: &Path) -> Option<(PathBuf, Vec<FaceId>)> {
+/// The library's file `src` and its faces, when the library reads that very file. Looks among the
+/// files of that name and those with `faces`: resolving the links of every file would be slow.
+fn read_from(snapshot: &Snapshot, src: &Path, faces: &[FaceId]) -> Option<(PathBuf, Vec<FaceId>)> {
     let canonical = src.canonicalize().ok();
-    // The names are compared first: resolving the links of every file in the library would be slow.
     let same_name = |path: &Path| path.file_name() == src.file_name() || path.file_name() == canonical.as_deref().and_then(Path::file_name);
-    let file = snapshot.files.iter().find(|file| file.key.path == src || (same_name(&file.key.path) && same_file(&file.key.path, src)))?;
+    let named = snapshot.files.iter().map(|file| &file.key.path).filter(|path| same_name(path));
+    let copies = faces.iter().filter_map(|id| snapshot.face(*id)).flat_map(|face| snapshot.copies(face));
+    let copies = copies.filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| &file.key.path);
+    let path = named.chain(copies).find(|path| *path == src || same_file(path, src))?;
+    let file = snapshot.files.iter().find(|file| file.key.path == *path)?;
     Some((file.key.path.clone(), file.faces.iter().map(|face| face.id).collect()))
 }
 
@@ -687,8 +693,9 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
         match std::fs::create_dir_all(&into)
             .and_then(|()| copy_file(&incoming.src, &into.join(incoming.src.file_name().unwrap_or_default()), || false))
         {
-            Ok(_) => {
+            Ok(copied) => {
                 report.copied += 1;
+                report.files.push(copied);
                 report.faces.extend(incoming.faces);
             }
             Err(e) => report.failed.push((incoming.src, e.to_string())),
@@ -719,9 +726,10 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
                 use_existing(&mut report, clash);
             }
             InLibrary::Replace => match copy_file(&clash.incoming.src, &clash.existing, || clash.unchanged()) {
-                Ok(replaced) => {
+                Ok(copied) => {
                     report.copied += 1;
-                    report.replaced |= replaced;
+                    report.replaced |= copied == clash.existing;
+                    report.files.push(copied);
                     report.faces.extend(clash.incoming.faces);
                 }
                 Err(e) => report.failed.push((clash.incoming.src, e.to_string())),
@@ -733,7 +741,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
 
 fn use_existing(report: &mut Report, clash: Clash) {
     report.existing += 1;
-    note_opened(report, &clash);
+    report.files.push(clash.existing);
     report.faces.extend(&clash.existing_faces);
     report.select.extend(clash.existing_faces);
 }
@@ -742,15 +750,8 @@ fn use_existing(report: &mut Report, clash: Clash) {
 fn skip(report: &mut Report, clash: Clash) {
     report.skipped += 1;
     if report.opened {
-        note_opened(report, &clash);
+        report.files.push(clash.existing);
         report.select.extend(clash.existing_faces);
-    }
-}
-
-/// Keeps which file of the library was opened itself: the font may have others.
-fn note_opened(report: &mut Report, clash: &Clash) {
-    if clash.same_place {
-        report.existing_files.push(clash.existing.clone());
     }
 }
 
@@ -764,18 +765,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Copies `src` to `target` through a staging file beside it, so the library never reads half a
 /// font: in place of the file there if `replace` says so once the copy is whole, else beside it,
-/// under the first free of the names with " 2", " 3" and so on after the stem. Returns whether it
-/// replaced the file.
-fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<bool> {
+/// under the first free of the names with " 2", " 3" and so on after the stem. Returns where the
+/// copy is: at `target` only when it replaced the file or the name was free.
+fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<PathBuf> {
     let mut staging = target.as_os_str().to_owned();
     // Named for the process: opening a font can start a second FontCraft, copying the same name.
     staging.push(format!(".{}{STAGING}", std::process::id()));
     let staging = PathBuf::from(staging);
     let result = std::fs::copy(src, &staging).and_then(|_| {
         if replace() {
-            return std::fs::rename(&staging, target).map(|()| true);
+            return std::fs::rename(&staging, target).map(|()| target.to_path_buf());
         }
-        trash::place_new(&staging, target).map(|_| false)
+        trash::place_new(&staging, target)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&staging);
@@ -817,7 +818,7 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     }
     if report.opened {
         library.import.show.extend(report.faces.iter().chain(&report.select).copied());
-        library.import.show_from.extend(report.existing_files.iter().cloned());
+        library.import.show_from.extend(report.files.iter().cloned());
         show_read(library);
     } else {
         select(library, &report.select);
@@ -1088,8 +1089,8 @@ mod copy_tests {
                 }
                 replace
             };
-            let replaced = copy_file(&src, &target, arrives).expect("the font is copied");
-            assert_eq!(replaced, replace, "{other:?}");
+            let copied = copy_file(&src, &target, arrives).expect("the font is copied");
+            assert_eq!(std::fs::read_to_string(&copied).expect("read"), "new", "{other:?}: the path returned is the copy");
             let holds: BTreeMap<String, String> = holds.into_iter().map(|(name, text)| (name.to_owned(), text.to_owned())).collect();
             assert_eq!(files(&to.0), holds, "{other:?}, replace {replace}");
         }
