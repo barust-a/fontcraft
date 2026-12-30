@@ -1024,11 +1024,14 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
 }
 
 /// #185: turning off a changed file that waits, or its folder, leaves alone the copy of its earlier
-/// font asked for from another folder, whether that copy waits for an answer or for its folder.
+/// font asked for from another folder, whether that copy waits for an answer or for its folder, and
+/// also with one more copy in the folder turned off, which the library lists first.
 #[test]
 fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
-    for (offline, whole_folder) in [(false, false), (false, true), (true, false), (true, true)] {
-        let name = format!("offline: {offline}, whole folder: {whole_folder}");
+    for (offline, whole_folder, one_more) in
+        [(false, false, false), (false, true, false), (false, true, true), (true, false, false), (true, true, false)]
+    {
+        let name = format!("offline: {offline}, whole folder: {whole_folder}, one more copy: {one_more}");
         let mut setup = Setup::new("svc-off-other-folder");
         let version = edited(HACK_REGULAR);
         let entry = setup.font("Hack-Library.ttf", &version);
@@ -1049,17 +1052,56 @@ fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
         let changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
         let new = changed.faces[0].id;
         let status = Status { progress: None, unavailable: if offline { vec![other] } else { Vec::new() } };
-        run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), status));
+        let mut files = vec![changed, copied];
+        if one_more {
+            files.insert(0, setup.font("A-Copy.ttf", &version));
+        }
+        let snapshot = setup.snapshot(files);
+        let listed_first = snapshot.preferred(snapshot.face(old).unwrap()).unwrap().0.key.path.clone();
+        assert_eq!(listed_first.starts_with(&setup.library), one_more, "{name}");
+        run(&service, Request::LibraryChanged(snapshot, status));
         run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
         assert_eq!(service.state().face(new), &FaceState::Pending, "{name}");
         let waits = if offline { FaceState::Waiting(Waiting::Offline) } else { FaceState::Pending };
         assert_eq!(service.state().face(old), &waits, "{name}");
 
+        assert_eq!(service.state().wanted_in(&setup.library), vec![new], "{name}");
         run(&service, if whole_folder { Request::DeactivateFolder(setup.library.clone()) } else { Request::Deactivate(vec![new]) });
         assert_eq!(service.state().face(new), &FaceState::Inactive, "{name}");
         assert_eq!(service.state().face(old), &waits, "{name}");
         assert!(setup.ledger().wants(old), "{name}");
     }
+}
+
+/// #185: turning off the folder of a changed file that was refused leaves alone the same new font
+/// that is active from another folder.
+#[test]
+fn turning_off_a_folder_keeps_the_new_font_that_is_active_from_another() {
+    let setup = Setup::new("svc-off-refused-elsewhere");
+    let entry = setup.font("Hack-Library.ttf", &edited(HACK_REGULAR));
+    let old = entry.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry], &os);
+    run(&service, Request::Activate(vec![old]));
+
+    let version = edited_at(HACK_REGULAR, 3);
+    let mut changed = setup.font("Hack-Library.ttf", &version);
+    changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+    let new = changed.faces[0].id;
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed.clone()]), setup.status(false)));
+    assert_eq!(service.state().wanted_in(&setup.library), vec![new]);
+
+    let other = setup.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let copy = other.join("Copy.ttf");
+    std::fs::write(&copy, &version).unwrap();
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, read_file(&copy).unwrap()]), setup.status(false)));
+    run(&service, Request::ActivateFrom(vec![(new, Some(copy.clone()))]));
+    assert_eq!(service.state().face(new), &FaceState::Active);
+
+    run(&service, Request::DeactivateFolder(setup.library.clone()));
+    assert_eq!(os.registered(), [session(&copy)].into());
+    assert_eq!((setup.ledger().wants(old), setup.ledger().wants(new)), (false, true));
 }
 
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
