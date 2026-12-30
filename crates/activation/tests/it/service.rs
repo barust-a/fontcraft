@@ -966,9 +966,10 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
         New,
         Old,
         Folder,
+        Everything,
     }
     for refused in [false, true] {
-        for (off, from_copy) in [(Off::New, false), (Off::Old, false), (Off::Folder, false), (Off::New, true)] {
+        for (off, from_copy) in [(Off::New, false), (Off::Old, false), (Off::Folder, false), (Off::Everything, false), (Off::New, true)] {
             let name = format!("{off:?} turned off, refused: {refused}, asked for from a copy: {from_copy}");
             let mut setup = Setup::new("svc-off-changed");
             setup.install("Hack-Regular.ttf", HACK_REGULAR);
@@ -1010,8 +1011,10 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
                     Off::New => Request::Deactivate(vec![new]),
                     Off::Old => Request::Deactivate(vec![old]),
                     Off::Folder => Request::DeactivateFolder(setup.library.clone()),
+                    Off::Everything => Request::DeactivateAll,
                 },
             );
+            assert_eq!(service.state().wanted_in(&setup.library).is_empty(), !from_copy, "{name}");
             if off == Off::New || !refused {
                 assert_eq!(service.state().face(new), &FaceState::Inactive, "{name}");
             }
@@ -1102,6 +1105,35 @@ fn turning_off_a_folder_keeps_the_new_font_that_is_active_from_another() {
     run(&service, Request::DeactivateFolder(setup.library.clone()));
     assert_eq!(os.registered(), [session(&copy)].into());
     assert_eq!((setup.ledger().wants(old), setup.ledger().wants(new)), (false, true));
+}
+
+/// #185: turning off a changed file that was refused leaves alone the copy of its earlier font that
+/// is active from another folder, also while the system keeps the changed file active.
+#[test]
+fn turning_off_a_changed_file_the_system_keeps_active_leaves_the_copy_active() {
+    let setup = Setup::new("svc-off-kept-active");
+    let version = edited(HACK_REGULAR);
+    let entry = setup.font("Hack-Library.ttf", &version);
+    let (old, path) = (entry.faces[0].id, entry.key.path.clone());
+    let other = setup.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let copy = other.join("Copy.ttf");
+    std::fs::write(&copy, &version).unwrap();
+    let copied = read_file(&copy).unwrap();
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry, copied.clone()], &os);
+    run(&service, Request::Activate(vec![old]));
+    os.fail(&path, OsError::Failed("in use".into()));
+    run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
+    assert_eq!(os.registered(), [session(&path), session(&copy)].into(), "the system keeps the first file");
+
+    let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+    changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+    let new = changed.faces[0].id;
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), setup.status(false)));
+    run(&service, Request::Deactivate(vec![new]));
+    assert!(os.registered().contains(&session(&copy)));
+    assert!(setup.ledger().wants(old));
 }
 
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
