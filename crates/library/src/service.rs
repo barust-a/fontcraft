@@ -14,6 +14,8 @@
 //! out, and changes only when the library's own files do.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -26,6 +28,7 @@ use chrono::{DateTime, Utc};
 use crate::cache::{self, IndexRef, InstalledFile, PlacedFace};
 use crate::face::Origin;
 use crate::id::{FaceId, Stamp};
+use crate::parallel;
 use crate::scan::{self, FileEntry};
 use crate::snapshot::{ClassHints, CopyChoices, Grouping, Installed, Replaced, Snapshot};
 use crate::watch::{FolderTimes, Hint, Hints, WatchMode};
@@ -40,6 +43,13 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// How often it does while it reads only installed fonts: each publish rebuilds the views over
 /// every family, and the installed fonts only fill in faces already listed.
 const PARTIAL_PUBLISH_INSTALLED: Duration = Duration::from_secs(5);
+/// How many times as long as the last publish took passes at least before the next one of a long
+/// scan: publishing takes longer the more fonts there are, and so does what the app does with each.
+const PARTIAL_PUBLISH_SHARE: u32 = 10;
+/// The files each thread reads before a long scan reports and publishes again.
+const READ_EACH: usize = 8;
+/// The files each thread analyzes before the worker looks at the time again.
+const ANALYZE_EACH: usize = 2;
 /// How often a long scan reports its progress.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// How long the worker analyzes files before it looks for messages again.
@@ -70,7 +80,8 @@ pub struct Options {
     pub debounce: Duration,
     /// How long after the last change the cache is written: 5 s. It is also written on shutdown.
     pub save_after: Duration,
-    /// How often reading and analyzing many files publish what is done so far: 1 s.
+    /// How often reading and analyzing many files publish what is done so far: 1 s, or less often
+    /// when a publish takes long. Zero publishes after every batch of files.
     pub publish_every: Duration,
     /// Categories and main scripts known from elsewhere, applied to every snapshot
     /// ([`Snapshot::apply_hints`]); [`LibraryService::set_class_hints`] replaces them.
@@ -325,11 +336,15 @@ struct Worker {
     unavailable: HashSet<PathBuf>,
     /// Files read lately, and when: polls look at them again until they stop changing.
     settling: HashMap<PathBuf, Instant>,
+    /// Outdated files that couldn't be read, each logged once.
+    unread: HashSet<PathBuf>,
     /// Library files read but not yet analyzed, in the order read.
     to_analyze: VecDeque<PathBuf>,
     /// The same for installed files: analyzed once the library's are.
     to_analyze_installed: VecDeque<PathBuf>,
     published_at: Instant,
+    /// How long the last publish took.
+    publish_took: Duration,
     /// `files` or `roots` changed since the last publish.
     changed: bool,
     published: bool,
@@ -365,9 +380,11 @@ impl Worker {
             folders: HashMap::new(),
             unavailable: HashSet::new(),
             settling: HashMap::new(),
+            unread: HashSet::new(),
             to_analyze: VecDeque::new(),
             to_analyze_installed: VecDeque::new(),
             published_at: Instant::now(),
+            publish_took: Duration::ZERO,
             changed: false,
             published: false,
             reading: true,
@@ -471,20 +488,24 @@ impl Worker {
         if !self.analyzing() {
             return;
         }
-        let start = Instant::now();
-        while start.elapsed() < ANALYZE_SLICE && !self.stopping() {
-            let Some(path) = self.to_analyze.pop_front().or_else(|| self.to_analyze_installed.pop_front()) else { break };
-            let Some(entry) = self.files.get(&path).filter(|e| !e.analyzed).cloned() else { continue };
+        let (start, stop) = (Instant::now(), self.stop_check());
+        while start.elapsed() < ANALYZE_SLICE && self.analyzing() {
+            let mut entries = Vec::new();
+            while entries.len() < parallel::threads() * ANALYZE_EACH {
+                let Some(path) = self.to_analyze.pop_front().or_else(|| self.to_analyze_installed.pop_front()) else { break };
+                entries.extend(self.files.get(&path).filter(|e| !e.analyzed).cloned());
+            }
+            let Some(analyzed) = parallel::map(&entries, &stop, |entry| scan::analyze_file(entry)) else { return };
             // A file that changed since it was read is read again, and queued again, by the
             // report or poll that sees the change.
-            if let Some(analyzed) = scan::analyze_file(&entry) {
-                self.files.insert(path, Arc::new(analyzed));
+            for entry in analyzed.into_iter().flatten() {
+                self.files.insert(entry.key.path.clone(), Arc::new(entry));
                 self.changed = true;
                 self.cache_behind();
             }
         }
         let every = if self.to_analyze.is_empty() { PARTIAL_PUBLISH_INSTALLED } else { self.options.publish_every };
-        if !self.analyzing() || self.published_at.elapsed() >= every {
+        if !self.analyzing() || self.published_at.elapsed() >= self.publish_pause(every) {
             self.publish();
         }
     }
@@ -504,6 +525,12 @@ impl Worker {
 
     fn stopping(&self) -> bool {
         self.shared.stop.load(Ordering::Relaxed)
+    }
+
+    /// [`Worker::stopping`] for the threads that read files.
+    fn stop_check(&self) -> impl Fn() -> bool + Sync + use<> {
+        let shared = Arc::clone(&self.shared);
+        move || shared.stop.load(Ordering::Relaxed)
     }
 
     /// Publishes the cached index before anything is read; a missing or unusable cache is written
@@ -717,12 +744,10 @@ impl Worker {
 
     /// Reads those of `paths` whose stamp differs from the one read; drops those that went.
     fn recheck(&mut self, paths: Vec<PathBuf>) {
-        let mut to_read = Vec::new();
-        for path in paths {
-            if self.stopping() {
-                return;
-            }
-            match Stamp::at(&path) {
+        let (mut to_read, stop) = (Vec::new(), self.stop_check());
+        let Some(stamps) = parallel::map(&paths, &stop, |path| Stamp::at(path)) else { return };
+        for (path, stamp) in paths.into_iter().zip(stamps) {
+            match stamp {
                 Some(stamp) if self.files.get(&path).is_some_and(|e| e.key.stamp == stamp) => {}
                 Some(_) => to_read.push(path),
                 None => {
@@ -757,25 +782,46 @@ impl Worker {
         let total = paths.len();
         self.set_progress(Some(Progress { done: 0, total }));
         let (mut reported, mut published) = (Instant::now(), Instant::now());
-        for (done, path) in (1..).zip(paths) {
-            if self.stopping() {
-                return false;
-            }
-            match scan::read_file(path) {
-                Some(entry) => {
-                    if !entry.analyzed {
-                        self.queue_analysis(path.clone());
+        let (mut done, stop) = (0, self.stop_check());
+        for some in paths.chunks(parallel::threads() * READ_EACH) {
+            // An entry marked outdated whose file didn't change: while that can't be opened, or its
+            // first byte can't be read, the entry stays, and the next look at the file tries again.
+            let files = &self.files;
+            let keeps = |path: &Path| {
+                let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| now.outdated() == entry.key.stamp);
+                files.get(path).is_some_and(marked) && !readable(path)
+            };
+            let read =
+                parallel::map(
+                    some,
+                    &stop,
+                    |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) },
+                );
+            let Some(read) = read else { return false };
+            for (path, read) in some.iter().zip(read) {
+                match read {
+                    FileRead::Kept => {
+                        if self.unread.insert(path.clone()) {
+                            log::warn!("{}: can't be read now; keeping its fonts as last read", path.display());
+                        }
+                        continue;
                     }
-                    self.files.insert(path.clone(), Arc::new(entry));
-                    self.settling.insert(path.clone(), Instant::now());
+                    FileRead::Fonts(entry) => {
+                        if !entry.analyzed {
+                            self.queue_analysis(path.clone());
+                        }
+                        self.files.insert(path.clone(), Arc::new(entry));
+                        self.settling.insert(path.clone(), Instant::now());
+                    }
+                    FileRead::Gone => {
+                        self.files.remove(path);
+                    }
                 }
-                None => {
-                    self.files.remove(path);
-                }
+                self.changed = true;
+                self.cache_behind();
             }
-            self.changed = true;
-            self.cache_behind();
-            if published.elapsed() >= self.options.publish_every {
+            done += some.len();
+            if published.elapsed() >= self.publish_pause(self.options.publish_every) {
                 self.publish();
                 published = Instant::now();
             }
@@ -788,11 +834,18 @@ impl Worker {
         true
     }
 
+    /// How long a long scan waits after a publish before the next: `least`, or longer when a
+    /// publish takes long itself.
+    fn publish_pause(&self, least: Duration) -> Duration {
+        if least.is_zero() { least } else { least.max(self.publish_took * PARTIAL_PUBLISH_SHARE) }
+    }
+
     /// Publishes a new snapshot when something changed, or when none was published yet.
     fn publish(&mut self) {
         if self.published && !self.changed {
             return;
         }
+        let start = Instant::now();
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         let mut snapshot = Snapshot::build_with(
             generation,
@@ -840,6 +893,7 @@ impl Worker {
         self.changed = false;
         self.published = true;
         self.published_at = Instant::now();
+        self.publish_took = start.elapsed();
         // The status is set before the wake, so the frame it brings reads both.
         let progress = lock(&self.shared.status).progress;
         self.set_status(progress, false);
@@ -957,6 +1011,23 @@ impl Worker {
                 self.save_at = Some(Instant::now() + SAVE_RETRY);
             }
         }
+    }
+}
+
+/// What reading a file came to.
+enum FileRead {
+    /// It can't be read now, and its entry stays.
+    Kept,
+    Fonts(FileEntry),
+    /// It has no entry: it went, or is no font file.
+    Gone,
+}
+
+/// Whether the file at `path` can be opened now and its first byte read, or is empty or gone.
+fn readable(path: &Path) -> bool {
+    match File::open(path).and_then(|mut file| file.read(&mut [0])) {
+        Ok(_) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
     }
 }
 

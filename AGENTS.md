@@ -96,10 +96,15 @@ apps/fontcraft             package fontcraft, binary fontcraft
                            collection export (export.rs), Move to Trash (trash.rs, its record
                            for Undo in trash/record.rs), copies of a font in several files
                            (copies.rs), Import Fonts (import.rs)
+  src/scrolls.rs           scrolling areas whose content keeps clear of the always-shown scroll bar
   src/look.rs              SuiteLook: the suite's theme selection as the runtime's root values
   src/menus.rs             the menu bar: craft-menu's model over the commands, native on macOS
-  src/settings.rs          the Settings window: Appearance, Library, Activation, Online, Start-up
-  src/startup/             Settings › Start-up: starting the app as the user signs in
+  src/settings.rs          the Settings window: Appearance, Library, Activation, Online, Start-up, About
+  src/updates.rs           updates of the app: the check at the start and Help › Check for Updates…,
+                           over craft-update's updater
+  src/startup/             Settings › Start-up: starting the app as the user signs in, closing to the tray
+  src/tray/                the system tray on Windows: hiding the window there and its icon (icon.rs),
+                           and one running app at a time (running.rs)
   src/shortcuts.rs         Help › Keyboard Shortcuts: the window's keymap, read-only, grouped by menu
   src/prefs.rs             Prefs: config.toml through craft-settings
   src/words.rs             the I18n: craft-i18n's rows
@@ -123,8 +128,10 @@ crates/os-macos            craft-font-os-macos-shim: the CoreText calls and the 
   user's setting names one. Installs try it first, then the index's URLs. The panel fetches
   previews of the fonts on screen from it unless the store's settings turn previews off.
 - Font downloads are allowed by default, as in ArtCraft Launcher. The user can turn them off in the
-  shared setting, and nothing is downloaded at startup.
-- The app adds no network use of its own beyond the font store's.
+  shared setting, and no font is downloaded at startup.
+- Besides the font store's, the app's only network use is craft-update's: the check for a newer
+  version at the start (none while the settings are kept nowhere) and when the user asks, and the
+  download of an update the user takes.
 - Every craft-libs dependency and patch in `Cargo.toml` names the same `rev`. `[patch.crates-io]`
   copies craft-libs' patches at that revision (its vendored crates and the egui and winit forks
   `craft::egui_fork` names); move them together. A test checks `Cargo.lock` against the forks.

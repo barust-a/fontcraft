@@ -16,9 +16,9 @@ pub mod faces;
 mod facts_cache;
 mod feature_about;
 pub mod features_ui;
-mod filters;
+pub(crate) mod filters;
 #[cfg(test)]
-mod flow_tests;
+pub(crate) mod flow_tests;
 pub mod folders;
 mod glyphs;
 mod import;
@@ -63,6 +63,7 @@ use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
 use craft::ui::runtime::open;
 
 use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
+use crate::updates::Updates;
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
@@ -231,6 +232,10 @@ pub struct Library {
     pub(crate) announced: Option<Filters>,
     /// The families that can't show the sample text are listed, dimmed.
     pub(crate) show_unfit: bool,
+    /// A filter narrows the online fonts, as the panel showing them last said: the Clear Filters command is on.
+    pub(crate) online_filtered: bool,
+    /// Clear Filters ran among the online fonts, and the panel clears its filters in its next pass.
+    pub(crate) clear_online: bool,
     /// The Language choice the sample text and reading direction last followed; `None` before the
     /// first frame, so the saved sample text stays as it was.
     language: Option<String>,
@@ -265,6 +270,13 @@ pub struct Library {
     pub(crate) rescan_shown: Option<Instant>,
     /// Whether the start of the rescan the status bar shows was announced.
     pub(crate) rescan_said: bool,
+    /// Updates of the app.
+    pub(crate) updates: Updates,
+    /// Whether the Fonts panel has an install, removal or download queued or running, as the
+    /// window last said ([`Library::set_fonts_busy`]).
+    fonts_busy: bool,
+    /// Whether a screen reader heard that many fonts are being activated, or deactivated.
+    pub(crate) underway_said: Option<bool>,
     /// The activation worker and each family's activation summary.
     pub(crate) activation: activation::Activation,
     /// The fonts installed on the system, which the service lists beside the library's.
@@ -319,7 +331,7 @@ impl Library {
         let setup = activation::Setup::for_app(&place);
         let (marks, cache, record, imports) = match place {
             DataPlace::Nowhere => (MarksStore::in_memory(), None, None, None),
-            DataPlace::At { library, cache } => {
+            DataPlace::At { library, cache, .. } => {
                 // Beside the library's own data, in the app's data folder.
                 let imports = library.parent().map(|dir| dir.join(import::DEFAULT_FOLDER));
                 (MarksStore::open(library.clone()), cache, Some(library.join(trash::RECORD_FILE)), imports)
@@ -388,6 +400,8 @@ impl Library {
             hidden: 0,
             announced: None,
             show_unfit: false,
+            online_filtered: false,
+            clear_online: false,
             language: None,
             families: None,
             marks_cache: marks_ui::MarksCache::default(),
@@ -406,6 +420,9 @@ impl Library {
             focused: true,
             rescan_shown: None,
             rescan_said: false,
+            updates: Updates::default(),
+            fonts_busy: false,
+            underway_said: None,
             activation,
             installed,
             installed_files: None,
@@ -537,11 +554,6 @@ impl Library {
         self.shown_lead().filter(|key| self.details.open_on(&self.place, key))
     }
 
-    /// Whether the place shown draws samples, so the sample text and size apply to it.
-    pub fn shows_samples(&self) -> bool {
-        matches!(self.place, Place::Library(_) | Place::Compare)
-    }
-
     /// Reads what the service published since the last frame and moves the user's marks of
     /// faces whose files changed. Call once per frame before the window shows; `focused` is
     /// whether the window has the focus, and its return looks at the folders and the installed
@@ -667,6 +679,21 @@ impl Library {
         self.actions.push(action);
     }
 
+    /// Says whether the Fonts panel has an install, removal or download queued or running, which
+    /// the library does not see itself.
+    pub(crate) fn set_fonts_busy(&mut self, busy: bool) {
+        self.fonts_busy = busy;
+    }
+
+    /// Whether something is under way that closing the app would cut short, so an update waits for it.
+    pub(crate) fn working(&self) -> bool {
+        let reading = self.service.rescanning() || self.service.status().progress.is_some();
+        let files = self.exports.busy() || self.printing.busy() || self.import.busy(reading) || self.trash.busy();
+        // An import that ends late in a pass leaves its follow-up actions for the next one.
+        let queued = !self.actions.is_empty();
+        queued || files || self.duplicates.busy() || self.caches.busy() || self.activation.working() || self.fonts_busy
+    }
+
     /// Carries out what the sidebar and the body asked for this pass, with the Host's file
     /// service and the window's dialogs, and reads the answers of earlier asks.
     pub fn act(&mut self, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format) {
@@ -764,6 +791,10 @@ impl Library {
         }
         // Again, so a batch asked for in this pass starts in it.
         import::pump(self, host, dialogs, words, cancel, format);
+        // Last, so an update that closes the app sees the work this pass started.
+        let about_shows = self.activation_ui.settings.shows_about();
+        let can_close = !self.working();
+        self.updates.pump(&self.repaint, dialogs, about_shows, can_close);
     }
 
     /// Adds the folders among `paths` to the library, at the end of its order.
