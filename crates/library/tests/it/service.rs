@@ -204,7 +204,7 @@ fn a_face_counts_as_replaced_only_once_every_file_is_read() {
         // Read after the changed file and before the moved copy, in many batches.
         let between: Vec<PathBuf> = (0..1000).map(|i| tmp.write(&format!("fonts/between-{i:03}.ttf"), b"not a font")).collect();
         if closed_halfway {
-            let (library, wakes) = start(Duration::from_millis(100));
+            let (library, wakes) = start(Duration::from_secs(1));
             wait_for(&library, &wakes, |s| s.faces.iter().any(|f| f.id != old));
             drop(library);
             let read = cache::read(&cache).expect("shutdown writes the cache").files;
