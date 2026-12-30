@@ -1077,34 +1077,42 @@ fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
 }
 
 /// #185: turning off the folder of a changed file that was refused leaves alone the same new font
-/// that is active from another folder.
+/// that is active from another folder, or waits for it.
 #[test]
-fn turning_off_a_folder_keeps_the_new_font_that_is_active_from_another() {
-    let setup = Setup::new("svc-off-refused-elsewhere");
-    let entry = setup.font("Hack-Library.ttf", &edited(HACK_REGULAR));
-    let old = entry.faces[0].id;
-    let os = Arc::new(Fake::default());
-    let service = setup.start(vec![entry], &os);
-    run(&service, Request::Activate(vec![old]));
+fn turning_off_a_folder_keeps_the_new_font_asked_for_from_another() {
+    for offline in [false, true] {
+        let setup = Setup::new("svc-off-refused-elsewhere");
+        let entry = setup.font("Hack-Library.ttf", &edited(HACK_REGULAR));
+        let old = entry.faces[0].id;
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![entry], &os);
+        run(&service, Request::Activate(vec![old]));
 
-    let version = edited_at(HACK_REGULAR, 3);
-    let mut changed = setup.font("Hack-Library.ttf", &version);
-    changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
-    let new = changed.faces[0].id;
-    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed.clone()]), setup.status(false)));
-    assert_eq!(service.state().wanted_in(&setup.library), vec![new]);
+        let version = edited_at(HACK_REGULAR, 3);
+        let mut changed = setup.font("Hack-Library.ttf", &version);
+        changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+        let new = changed.faces[0].id;
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![changed.clone()]), setup.status(false)));
+        assert_eq!(service.state().wanted_in(&setup.library), vec![new]);
 
-    let other = setup.root.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    let copy = other.join("Copy.ttf");
-    std::fs::write(&copy, &version).unwrap();
-    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, read_file(&copy).unwrap()]), setup.status(false)));
-    run(&service, Request::ActivateFrom(vec![(new, Some(copy.clone()))]));
-    assert_eq!(service.state().face(new), &FaceState::Active);
+        let other = setup.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let copy = other.join("Copy.ttf");
+        std::fs::write(&copy, &version).unwrap();
+        // The copy comes first of the font's files.
+        let roots = [other.clone(), setup.library.clone()];
+        let snapshot = Arc::new(Snapshot::build(1, &roots, Arc::default(), [read_file(&copy).unwrap(), changed].map(Arc::new)));
+        let unavailable = if offline { vec![setup.library.clone(), other] } else { Vec::new() };
+        run(&service, Request::LibraryChanged(snapshot, Status { progress: None, unavailable }));
+        run(&service, Request::ActivateFrom(vec![(new, Some(copy.clone()))]));
+        let (state, registered) = if offline { (FaceState::Waiting(Waiting::Offline), None) } else { (FaceState::Active, Some(session(&copy))) };
+        assert_eq!(service.state().face(new), &state);
 
-    run(&service, Request::DeactivateFolder(setup.library.clone()));
-    assert_eq!(os.registered(), [session(&copy)].into());
-    assert_eq!((setup.ledger().wants(old), setup.ledger().wants(new)), (false, true));
+        run(&service, Request::DeactivateFolder(setup.library.clone()));
+        assert_eq!(service.state().face(new), &state, "offline: {offline}");
+        assert_eq!(os.registered(), registered.into_iter().collect(), "offline: {offline}");
+        assert_eq!((setup.ledger().wants(old), setup.ledger().wants(new)), (false, true), "offline: {offline}");
+    }
 }
 
 /// #185: turning off a changed file that was refused leaves alone the copy of its earlier font that
