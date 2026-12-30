@@ -3446,6 +3446,8 @@ fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_wh
         Skipped,
         Library,
         System,
+        /// Installed, while the list leaves the system's fonts out.
+        HiddenSystem,
     }
     for (from, name, bytes, family, copies) in [
         (From::Outside, "egui-icons.ttf", EGUI_ICONS, "emoji", 1),
@@ -3453,6 +3455,7 @@ fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_wh
         (From::Skipped, "Same Hack.ttf", HACK_REGULAR, "Hack", 0),
         (From::Library, "Hack-Regular.ttf", HACK_REGULAR, "Hack", 0),
         (From::System, "Emoji.ttf", NOTO_EMOJI_REGULAR, "Noto Emoji", 0),
+        (From::HiddenSystem, "Emoji.ttf", NOTO_EMOJI_REGULAR, "Noto Emoji", 0),
     ] {
         let (fonts, ledger, outside, system) =
             (temp_folder("open"), temp_folder("open-ledger"), temp_folder("open-from"), temp_folder("open-system"));
@@ -3462,15 +3465,18 @@ fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_wh
             prefs.import.in_library =
                 if matches!(from, From::Skipped) { crate::prefs::InLibrary::Skip } else { crate::prefs::InLibrary::UseExisting };
             prefs.import.in_library_silent = !matches!(from, From::Library | From::System);
+            prefs.library.show_system = !matches!(from, From::HiddenSystem);
         });
         let opened = match from {
             From::Outside | From::Skipped => &outside,
             From::Library => &fonts,
-            From::System => &system,
+            From::System | From::HiddenSystem => &system,
         };
         let opened = opened.0.join(name);
         std::fs::write(&opened, bytes).expect("a font is written");
-        let installed = if matches!(from, From::System) { vec![opened.clone()] } else { Vec::new() };
+        let other = system.0.join("Other.ttf");
+        std::fs::write(&other, EGUI_ICONS).expect("a font is written");
+        let installed = if matches!(from, From::System | From::HiddenSystem) { vec![opened.clone(), other.clone()] } else { Vec::new() };
         let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), installed, prefs);
         let files = || std::fs::read_dir(&fonts.0).expect("listed").count();
         let before = files();
@@ -3492,6 +3498,62 @@ fn a_font_file_opened_from_the_file_manager_shows_selected_and_is_copied_only_wh
         let shown = library.snapshot.family(key).map(|family| family.name.to_string()).expect("the family is in the library");
         assert!(names(library).contains(&shown), "{from:?} {name}: the list shows {shown}");
         assert_eq!(shown, family, "{from:?} {name}: the family opened is the one selected");
+        let lists_other = library.snapshot.files.iter().any(|file| file.key.path == other);
+        assert_eq!(lists_other, matches!(from, From::System), "{from:?} {name}: the system's other fonts stay as the settings have them");
+    }
+}
+
+/// The library learns that a font is an emoji font only once it has read its characters.
+#[test]
+fn an_opened_emoji_font_stays_listed_once_the_library_knows_what_it_is() {
+    let (fonts, ledger, system) = (temp_folder("open-late"), temp_folder("open-late-ledger"), temp_folder("open-late-system"));
+    let emoji = system.0.join("Emoji.ttf");
+    std::fs::write(&emoji, NOTO_EMOJI_REGULAR).expect("a font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![emoji.clone()]);
+    shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![emoji]));
+    let known = |library: &Library| !library.view.filters.categories.is_empty();
+    settle_library_until(&mut fx, &shared, known);
+
+    for searched in [false, true] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            super::import::show_as_text(library);
+            if searched {
+                library.place = Place::Library(View::Favourites);
+            }
+        }
+        fx.settle();
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        assert_eq!(known(library), !searched, "the filter follows only while the list is as it was shown");
+        assert_eq!(names(library).contains(&"Noto Emoji".to_owned()), !searched);
+    }
+}
+
+/// A font with a file in two folders shows in the folder of the file that was opened, also when
+/// the library reads that folder through a link.
+#[test]
+fn an_opened_copy_shows_in_its_own_folder() {
+    for (linked, second) in [(false, false), (false, true), (cfg!(unix), true)] {
+        let (fonts, ledger, outside) = (temp_folder("open-copy"), temp_folder("open-copy-ledger"), temp_folder("open-copy-from"));
+        let (folder, link) = (outside.0.join("Second"), outside.0.join("Link"));
+        std::fs::create_dir(&folder).expect("a folder is made");
+        std::fs::write(folder.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link).expect("the link is made");
+        let added = if linked { link } else { folder.clone() };
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        shared.borrow_mut().as_mut().expect("open").add_folders(vec![added.clone()]);
+        settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path.starts_with(&added)));
+
+        let (opened, shown) = if second { (&folder, &added) } else { (&fonts.0, &fonts.0) };
+        shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![opened.join("Hack-Regular.ttf")]));
+        settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert_eq!(library.place, Place::Library(View::Folder(shown.clone())), "linked {linked}, second {second}");
+        assert!(!on_screen(&fx, "Fonts Already in the Library"), "linked {linked}: nothing is asked");
     }
 }
 

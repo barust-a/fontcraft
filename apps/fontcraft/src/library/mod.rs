@@ -289,6 +289,8 @@ pub struct Library {
     /// The installed files as last listed, the system's included, so a change of `show_system`
     /// sends the list again.
     installed_files: Option<Vec<(PathBuf, Origin)>>,
+    /// The system's fonts the user opened, listed also while the others don't show.
+    opened_installed: Vec<PathBuf>,
     /// The files of `installed_files` with their links resolved, once something asked.
     installed_real: OnceCell<HashSet<PathBuf>>,
     /// The fonts installed on the system show beside the library's own.
@@ -434,6 +436,7 @@ impl Library {
             activation,
             installed,
             installed_files: None,
+            opened_installed: Vec::new(),
             installed_real: OnceCell::new(),
             show_system: read.show_system,
             sources,
@@ -603,6 +606,7 @@ impl Library {
         if before.grouping != self.snapshot.grouping {
             self.regroup(&before);
         }
+        import::keep_listed(self);
         if before.generation != self.snapshot.generation || before.grouping != self.snapshot.grouping {
             self.name_comparison();
         }
@@ -977,6 +981,10 @@ impl Library {
         if !show {
             self.view.filters.drop_system();
         }
+        self.list_shown_installed();
+    }
+
+    fn list_shown_installed(&self) {
         if let Some(files) = &self.installed_files {
             self.service.set_installed(self.shown_installed(files));
         }
@@ -1012,7 +1020,19 @@ impl Library {
 
     /// The installed `files` the library lists: the system's only while they show.
     fn shown_installed(&self, files: &[(PathBuf, Origin)]) -> Vec<(PathBuf, Origin)> {
-        files.iter().filter(|(_, origin)| self.show_system || *origin != Origin::System).cloned().collect()
+        let shown = |(path, origin): &&(PathBuf, Origin)| self.show_system || *origin != Origin::System || self.opened_installed.contains(path);
+        files.iter().filter(shown).cloned().collect()
+    }
+
+    /// Lists those of the `opened` files that are installed on the system, also while the
+    /// system's fonts don't show.
+    fn list_installed(&mut self, opened: Vec<PathBuf>) {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let opened: Vec<PathBuf> = opened.iter().filter(|path| self.is_installed(path)).map(|path| real(path)).collect();
+        let Some(files) = self.installed_files.as_ref().filter(|_| !self.show_system && !opened.is_empty()) else { return };
+        let found: Vec<PathBuf> = files.iter().map(|(path, _)| path).filter(|path| opened.contains(&real(path))).cloned().collect();
+        self.opened_installed.extend(found);
+        self.list_shown_installed();
     }
 
     fn recover(&mut self, recovery: fn(&mut MarksStore) -> Result<(), MarksError>) {

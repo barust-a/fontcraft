@@ -29,7 +29,7 @@ use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, Stamp, View, 
 
 use super::marks_ui::{Edit, Mark, Request};
 use super::{Action, Library, Place, trash};
-use crate::prefs::{FolderImport, InLibrary, SamePlace};
+use crate::prefs::{Filters, FolderImport, InLibrary, SamePlace};
 use crate::scrolls;
 use crate::words::LibraryWords;
 
@@ -63,10 +63,22 @@ pub struct State {
     activate: Vec<FaceId>,
     /// Opened faces to show once the library has read them.
     show: Vec<FaceId>,
+    /// The library's files the system asked the app to open, of the faces in `show`.
+    show_from: Vec<PathBuf>,
+    /// The opened fonts shown last, while the list is as they were shown in.
+    shown: Option<Shown>,
     /// A look at the folders was asked for, for the opened fonts waiting in `queued`.
     looking: bool,
     /// When the last import that asked for an activation ended.
     ended: Option<Instant>,
+}
+
+/// Opened fonts the list was set to show, and how.
+struct Shown {
+    faces: Vec<FaceId>,
+    place: Place,
+    selection: Selection<FamilyKey>,
+    filters: Filters,
 }
 
 /// How long an import counts as under way for the fonts it is to activate while the library reads
@@ -230,6 +242,8 @@ struct Report {
     faces: Vec<FaceId>,
     /// The faces already in the library that the user chose to use, to select.
     select: Vec<FaceId>,
+    /// The files of the library that were opened themselves.
+    existing_files: Vec<PathBuf>,
     opened: bool,
 }
 
@@ -290,6 +304,8 @@ fn looked_for_opened(library: &mut Library) -> bool {
         return false;
     }
     if !library.import.looking {
+        let opened = library.import.queued.iter().filter(|batch| batch.opened).flat_map(|batch| batch.files.iter().cloned()).collect();
+        library.list_installed(opened);
         library.rescan();
     }
     library.import.looking = library.service.rescanning();
@@ -411,19 +427,46 @@ fn show_read(library: &mut Library) {
         return;
     }
     let faces: Vec<FaceId> = std::mem::take(&mut library.import.show).into_iter().filter(read).collect();
+    let files = std::mem::take(&mut library.import.show_from);
     if faces.is_empty() {
         return;
     }
     library.search.clear();
     library.clear_filters();
     library.show_unfit = true;
-    let view = folder_of_all(library, &faces).map_or(View::All, View::Folder);
+    let view = folder_of_all(library, &faces, &files).map_or(View::All, View::Folder);
     if view.can_hide_non_text() && !library.view.show_non_text {
         library.view.filters.categories = categories_with_hidden(library, &faces);
     }
     library.place = Place::Library(view);
     select(library, &faces);
     library.reveal = library.selection.lead.clone();
+    let (place, selection, filters) = (library.place.clone(), library.selection.clone(), library.view.filters.clone());
+    library.import.shown = Some(Shown { faces, place, selection, filters });
+}
+
+/// Keeps opened fonts listed when they turn out to be symbol, maths or emoji fonts, until the user
+/// changes the list. Runs before the list is read again: that deselects what it leaves out.
+pub(super) fn keep_listed(library: &mut Library) {
+    let Some(shown) = library.import.shown.take() else { return };
+    let as_shown = library.place == shown.place && library.selection == shown.selection && library.view.filters == shown.filters;
+    if !as_shown || !matches!(&shown.place, Place::Library(view) if view.can_hide_non_text()) || library.view.show_non_text {
+        return;
+    }
+    let categories = categories_with_hidden(library, &shown.faces);
+    if categories != shown.filters.categories {
+        library.view.filters.categories = categories;
+        library.reveal = library.selection.lead.clone();
+    }
+    library.import.shown = Some(Shown { filters: library.view.filters.clone(), ..shown });
+}
+
+/// Puts the list as it shows the opened fonts before their characters are read: all taken for text.
+#[cfg(test)]
+pub(super) fn show_as_text(library: &mut Library) {
+    library.view.filters.categories.clear();
+    let shown = library.import.shown.as_mut().expect("opened fonts show");
+    shown.filters = library.view.filters.clone();
 }
 
 /// The category filter that lists every family of `faces` where symbol, maths and emoji fonts are
@@ -438,15 +481,18 @@ fn categories_with_hidden(library: &Library, faces: &[FaceId]) -> Vec<String> {
     categories.into_iter().map(|(_, id)| id.to_owned()).collect()
 }
 
-/// The folder of the library that holds a file of each of `faces`.
-fn folder_of_all(library: &Library, faces: &[FaceId]) -> Option<PathBuf> {
+/// The folder of the library that holds a file of each of `faces`; one with a file of `opened` first.
+fn folder_of_all(library: &Library, faces: &[FaceId], opened: &[PathBuf]) -> Option<PathBuf> {
     let snapshot = &library.snapshot;
     let folders = |id: &FaceId| -> Vec<PathBuf> {
         let copies = snapshot.face(*id).map(|face| snapshot.copies(face)).unwrap_or_default();
         let files = copies.iter().filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.as_path());
         files.filter(|path| library.in_library(path)).filter_map(Path::parent).map(Path::to_path_buf).collect()
     };
-    folders(faces.first()?).into_iter().find(|folder| faces.iter().all(|id| folders(id).contains(folder)))
+    let mut found = folders(faces.first()?);
+    found.retain(|folder| faces.iter().all(|id| folders(id).contains(folder)));
+    let at = found.iter().position(|folder| opened.iter().any(|file| file.parent() == Some(folder))).unwrap_or_default();
+    found.into_iter().nth(at)
 }
 
 /// Selects the families of `faces` that the library has.
@@ -575,7 +621,9 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
 /// The library's file `src` and its faces, when the library reads that very file.
 fn read_from(snapshot: &Snapshot, src: &Path) -> Option<(PathBuf, Vec<FaceId>)> {
     let canonical = src.canonicalize().ok();
-    let file = snapshot.files.iter().find(|file| file.key.path == src || canonical.as_deref() == Some(file.key.path.as_path()))?;
+    // The names are compared first: resolving the links of every file in the library would be slow.
+    let same_name = |path: &Path| path.file_name() == src.file_name() || path.file_name() == canonical.as_deref().and_then(Path::file_name);
+    let file = snapshot.files.iter().find(|file| file.key.path == src || (same_name(&file.key.path) && same_file(&file.key.path, src)))?;
     Some((file.key.path.clone(), file.faces.iter().map(|face| face.id).collect()))
 }
 
@@ -685,6 +733,7 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
 
 fn use_existing(report: &mut Report, clash: Clash) {
     report.existing += 1;
+    note_opened(report, &clash);
     report.faces.extend(&clash.existing_faces);
     report.select.extend(clash.existing_faces);
 }
@@ -693,7 +742,15 @@ fn use_existing(report: &mut Report, clash: Clash) {
 fn skip(report: &mut Report, clash: Clash) {
     report.skipped += 1;
     if report.opened {
+        note_opened(report, &clash);
         report.select.extend(clash.existing_faces);
+    }
+}
+
+/// Keeps which file of the library was opened itself: the font may have others.
+fn note_opened(report: &mut Report, clash: &Clash) {
+    if clash.same_place {
+        report.existing_files.push(clash.existing.clone());
     }
 }
 
@@ -760,6 +817,7 @@ fn finish(library: &mut Library, words: &LibraryWords, format: &Format, report: 
     }
     if report.opened {
         library.import.show.extend(report.faces.iter().chain(&report.select).copied());
+        library.import.show_from.extend(report.existing_files.iter().cloned());
         show_read(library);
     } else {
         select(library, &report.select);
