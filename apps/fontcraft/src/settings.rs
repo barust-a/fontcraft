@@ -259,6 +259,33 @@ impl SettingsWindow {
         page.clone_into(&mut self.state.selected);
     }
 
+    /// Closes the window. The next opening reads the store again: another app may change it meanwhile.
+    fn shut(&mut self) {
+        self.open = false;
+        self.online = Online::default();
+        self.startup = StartupPage::default();
+        self.appearance_target = Target::default();
+    }
+
+    /// Opens the window with the preview server field in view.
+    #[cfg(test)]
+    pub fn open_on_server(&mut self) {
+        self.open_on("online");
+        self.online.advanced = true;
+    }
+
+    /// The text of the preview server field.
+    #[cfg(test)]
+    pub fn typed_server(&self) -> &str {
+        &self.online.typed
+    }
+
+    /// As the user types `text` in the preview server field.
+    #[cfg(test)]
+    pub fn type_server(&mut self, text: &str) {
+        text.clone_into(&mut self.online.typed);
+    }
+
     /// Whether the window shows the About page, which says where updates stand.
     pub fn shows_about(&self) -> bool {
         self.open && self.state.selected == ABOUT && self.state.search.is_empty()
@@ -490,7 +517,7 @@ struct Pages<'a> {
     import: ImportPrefs,
     asks: Vec<LibraryAsk>,
     startup: &'a mut StartupPage,
-    /// Closing the window keeps the app in the system tray.
+    /// Closing the window keeps the app in the system tray or menu bar.
     close_to_tray: bool,
     duplicates_walk: &'a mut Walk,
     /// The Duplicates page, as the library last listed it.
@@ -1504,10 +1531,22 @@ pub fn show(
         library.duplicates.confirming = false;
     }
     if shown.closed.is_some() {
-        window.open = false;
-        // The next opening reads the store again: another app may change it meanwhile.
-        window.online = Online::default();
-        window.startup = StartupPage::default();
-        window.appearance_target = Target::default();
+        window.shut();
     }
+}
+
+/// Closes the settings window, if it is open, as the app quits: it would refuse the quit. A server
+/// typed in its field lands as when the field loses the focus. The other settings applied as they were
+/// set, but for a number still being changed (a sum, an emptied field), which stays what it was. A question about deleting copies goes unanswered, so they stay.
+pub fn close(library: &mut Library, store: &mut dyn OnlineStore, words: &LibraryWords) {
+    let window = &mut library.activation_ui.settings;
+    if !window.open {
+        return;
+    }
+    if window.online.read.as_ref().is_some_and(|read| !read.env_sets_it()) {
+        window.online.apply_server(store, words);
+    }
+    window.shut();
+    library.duplicates.outcome = None;
+    library.duplicates.confirming = false;
 }
