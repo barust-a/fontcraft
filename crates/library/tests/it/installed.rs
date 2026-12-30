@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use craft::i18n::Folder;
 use craft_font_library::{
-    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, MarksStore, Origin, QueryEngine, Snapshot, View, read_file, scan,
+    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, MarksStore, Origin, QueryEngine, Replaced, Snapshot, View, read_file, scan,
 };
 use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
 use crate::service::{has_hack, start, wait_for};
-use crate::{TempDir, edited, hack_id};
+use crate::{TempDir, edited, hack_id, with_table_changed};
 
 const TODAY: u32 = 20_000;
 
@@ -150,4 +150,39 @@ fn the_library_service_reads_installed_fonts_beside_its_folders() {
     let (library, wakes) = start(vec![tmp.0.join("library")], Some(&cache));
     let first = wait_for(&library, &wakes, |s| !s.families.is_empty());
     assert!(has_ubuntu(&first), "a start shows the cached installed fonts before the app lists them");
+}
+
+/// `font` with the "Hack" of its names changed to ".ack": a private system family.
+fn private(font: &[u8]) -> Vec<u8> {
+    with_table_changed(font, b"name", |names| {
+        for hack in [&b"Hack"[..], b"\0H\0a\0c\0k"] {
+            let first = hack.len() / 4 - 1;
+            while let Some(at) = names.windows(hack.len()).position(|w| w == hack) {
+                names[at + first] = b'.';
+            }
+        }
+    })
+}
+
+/// Marks stay on a face while the library still lists it. An installed copy keeps it listed,
+/// unless its family is a private one.
+#[test]
+fn a_face_left_only_in_a_private_installed_font_counts_as_replaced() {
+    for is_private in [false, true] {
+        let font = if is_private { private(HACK_REGULAR) } else { HACK_REGULAR.to_vec() };
+        let tmp = TempDir::new();
+        let own = tmp.write("library/font.ttf", &font);
+        let installed = tmp.write("system/font.ttf", &font);
+        let (library, wakes) = start(vec![tmp.0.join("library")], None);
+        library.set_installed(vec![(installed, Origin::System)]);
+        let old = wait_for(&library, &wakes, |s| s.files.len() == 2).faces[0].id;
+
+        std::fs::write(&own, edited(&font)).unwrap();
+        library.rescan();
+        let is_new = |s: &Snapshot| s.faces.iter().find(|f| f.id != old).map(|f| f.id);
+        let after = wait_for(&library, &wakes, |s| is_new(s).is_some() && !library.rescanning());
+        assert_eq!(after.face(old).is_none(), is_private, "private {is_private}: gone from the library");
+        let replaced = Replaced { old, new: is_new(&after).unwrap() };
+        assert_eq!(library.pending_replaced().contains(&replaced), is_private, "private {is_private}: replaced");
+    }
 }

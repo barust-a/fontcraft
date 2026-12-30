@@ -739,7 +739,8 @@ impl Worker {
         let was_reading = std::mem::take(&mut self.reading);
         // The last publish may show every file already, but not yet what they replaced.
         if was_reading && self.published && !self.changed {
-            if self.note_replaced() {
+            let shown = Arc::clone(&lock(&self.shared.snapshot));
+            if self.note_replaced(&shown) {
                 (self.wake)();
             }
         } else {
@@ -821,7 +822,7 @@ impl Worker {
         for (face, day) in snapshot.faces.iter_mut().zip(days) {
             face.added_day = day;
         }
-        self.note_replaced();
+        self.note_replaced(&snapshot);
         // The library alone is published again only when its own files or folders changed, so
         // changes to the installed fonts don't reach what reads it.
         let mut own = (0u32..).zip(&snapshot.files).filter(|(i, _)| snapshot.file_origin(*i).is_none()).map(|(_, f)| f);
@@ -863,8 +864,8 @@ impl Worker {
 
     /// Adds the faces replaced since the last time to those the app has yet to hear of; returns
     /// whether there were any.
-    fn note_replaced(&mut self) -> bool {
-        let replaced = self.note_placed();
+    fn note_replaced(&mut self, snapshot: &Snapshot) -> bool {
+        let replaced = self.note_placed(snapshot);
         if replaced.is_empty() {
             return false;
         }
@@ -879,14 +880,13 @@ impl Worker {
         true
     }
 
-    /// Records the face at each place; returns those that took the place of another face that is
-    /// no longer in the library (while another copy holds it, marks stay on it). While files are
-    /// still unread, one of them may hold the old face: its place is looked at again afterwards.
-    fn note_placed(&mut self) -> Vec<Replaced> {
-        let present: HashSet<FaceId> = self.files.values().flat_map(|f| &f.faces).map(|face| face.id).collect();
+    /// Records the face at each place in `snapshot`; returns those that took the place of another
+    /// face that is no longer in the library (while another copy holds it, marks stay on it). While
+    /// files are still unread, one may hold the old face: its place is looked at again afterwards.
+    fn note_placed(&mut self, snapshot: &Snapshot) -> Vec<Replaced> {
         let mut replaced = Vec::new();
         let mut changed = false;
-        for entry in self.files.values() {
+        for entry in &snapshot.files {
             if entry.faces.is_empty() {
                 continue;
             }
@@ -901,7 +901,7 @@ impl Worker {
                     Some((_, _, id)) if *id == face.id || self.reading => {}
                     Some((_, _, id)) => {
                         let old = std::mem::replace(id, face.id);
-                        if !present.contains(&old) {
+                        if snapshot.face(old).is_none() {
                             replaced.push(Replaced { old, new: face.id });
                         }
                         changed = true;

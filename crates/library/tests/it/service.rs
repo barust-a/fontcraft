@@ -126,10 +126,14 @@ fn a_face_counts_as_replaced_only_once_every_file_is_read() {
         // While the library is closed, one file gets another version and the other moves or goes.
         std::fs::write(&changed, edited(HACK_REGULAR)).unwrap();
         if copy_stays { std::fs::rename(&copy, tmp.0.join("fonts/c.ttf")) } else { std::fs::remove_file(&copy) }.unwrap();
-        tmp.write("fonts/read-last.ttf", b"not a font");
+        // Read after the changed file and before the moved copy.
+        let between: Vec<PathBuf> = (0..100).map(|i| tmp.write(&format!("fonts/between-{i:02}.ttf"), b"not a font")).collect();
         if closed_halfway {
-            let (library, wakes) = start(Duration::from_millis(300));
+            let (library, wakes) = start(Duration::from_millis(50));
             wait_for(&library, &wakes, |s| s.faces.iter().any(|f| f.id != old));
+            drop(library);
+            let read = cache::read(&cache).expect("shutdown writes the cache").files;
+            assert!(!read.iter().any(|f| Some(&f.key.path) == between.last()), "{case}: the scan was cut short");
         }
         let (library, wakes) = start(Duration::ZERO);
         library.rescan();
