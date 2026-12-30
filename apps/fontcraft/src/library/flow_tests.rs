@@ -3,7 +3,7 @@
 //! through its context menu's command.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -3580,7 +3580,17 @@ fn an_opened_font_copied_as_a_duplicate_shows_in_the_folder_of_the_copy() {
     shared.borrow_mut().as_mut().expect("open").ask(Action::OpenFonts(vec![opened]));
     settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
     assert!(fonts.0.join("Icons.ttf").exists(), "the font is copied");
-    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::Folder(fonts.0.clone())));
+    assert_shown_in(&shared, "emoji", &fonts.0);
+}
+
+/// Asserts that only `family` is selected, in the list of `folder`.
+fn assert_shown_in(shared: &Shared, family: &str, folder: &Path) {
+    let library = shared.borrow();
+    let library = library.as_ref().expect("open");
+    let selected: Vec<_> =
+        library.selection.items.iter().filter_map(|key| library.snapshot.family(key)).map(|family| family.name.to_string()).collect();
+    assert_eq!(selected, [family]);
+    assert_eq!(library.place, Place::Library(View::Folder(folder.to_path_buf())));
 }
 
 /// The library reads a hidden file through a link of another name: opening the file shows that font.
@@ -3600,6 +3610,7 @@ fn an_opened_file_the_library_reads_under_another_name_is_only_shown() {
     settle_library_until(&mut fx, &shared, |library| !library.selection.items.is_empty());
     assert!(!on_screen(&fx, "Fonts Already in the Library"), "nothing is asked");
     assert_eq!(files(), before, "nothing is copied");
+    assert_shown_in(&shared, "emoji", &fonts.0);
 }
 
 #[test]
