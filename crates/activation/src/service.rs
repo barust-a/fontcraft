@@ -291,6 +291,11 @@ impl ActivationState {
 /// The files each face comes from: see [`Worker::known_files`].
 type KnownFiles<'a> = HashMap<FaceId, Vec<&'a Path>>;
 
+/// The first of the `known` files of `face` that isn't the one at `path`.
+fn other_known_file<'a>(known: &KnownFiles<'a>, face: FaceId, path: &Path) -> Option<&'a Path> {
+    known.get(&face)?.iter().copied().find(|file| *file != path)
+}
+
 fn in_folder(paths: &HashMap<FaceId, PathBuf>, folder: &Path) -> Vec<FaceId> {
     let mut faces: Vec<FaceId> = paths.iter().filter(|(_, path)| path.starts_with(folder)).map(|(face, _)| *face).collect();
     faces.sort();
@@ -1428,8 +1433,22 @@ impl Worker {
     /// Whether `face` is on from another one of the `known` files than the one at `path`, or waits
     /// for one or for an unavailable folder.
     fn on_from_another(&self, known: &KnownFiles<'_>, face: FaceId, path: &Path) -> bool {
+        self.waits_offline(face) || other_known_file(known, face, path).is_some()
+    }
+
+    fn waits_offline(&self, face: FaceId) -> bool {
         self.notes.get(&face) == Some(&FaceState::Waiting(Waiting::Offline))
-            || known.get(&face).is_some_and(|files| files.iter().any(|file| *file != path))
+    }
+
+    /// The other file that `face` is on from, or waits for: see [`Worker::on_from_another`].
+    fn other_file(&self, known: &KnownFiles<'_>, face: FaceId, path: &Path) -> Option<PathBuf> {
+        let other = other_known_file(known, face, path).map(Path::to_path_buf);
+        other.or_else(|| self.preferred_file(face).filter(|_| self.waits_offline(face)))
+    }
+
+    fn preferred_file(&self, face: FaceId) -> Option<PathBuf> {
+        let record = self.snapshot.face(face)?;
+        self.snapshot.preferred(record).map(|(entry, _)| entry.key.path.clone())
     }
 
     /// Those of [`Worker::changed_faces`] whose earlier face isn't on from another file.
@@ -2073,9 +2092,13 @@ impl Worker {
     /// place of a face that a changed file replaced, that of its new one.
     fn removable_paths(&self) -> HashMap<FaceId, PathBuf> {
         let (known, mut paths) = (self.known_files(), self.wanted_paths());
-        // A new face that is on from another file isn't the changed file's.
-        for (old, ..) in self.replaced_faces(&known).filter(|(_, new, path)| !self.on_from_another(&known, *new, path)) {
-            paths.remove(&old);
+        // A face that is on from another file is that file's, not the changed one's.
+        for (old, new, path) in self.changed_faces() {
+            if let Some(file) = self.other_file(&known, old, path) {
+                paths.insert(old, file);
+            } else if !self.on_from_another(&known, old, path) && !self.on_from_another(&known, new, path) {
+                paths.remove(&old);
+            }
         }
         for (_, new, path) in self.changed_faces().filter(|(_, new, path)| !self.on_from_another(&known, *new, path)) {
             paths.insert(new, path.to_path_buf());
@@ -2094,10 +2117,7 @@ impl Worker {
             .intents
             .iter()
             .filter_map(|i| {
-                let path = files.get(&i.face).map(|p| p.to_path_buf()).or_else(|| {
-                    let record = self.snapshot.face(i.face)?;
-                    self.snapshot.preferred(record).map(|(entry, _)| entry.key.path.clone())
-                })?;
+                let path = files.get(&i.face).map(|p| p.to_path_buf()).or_else(|| self.preferred_file(i.face))?;
                 Some((i.face, path))
             })
             .collect()

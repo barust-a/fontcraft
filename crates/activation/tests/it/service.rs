@@ -1069,6 +1069,7 @@ fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
         assert_eq!(service.state().face(old), &waits, "{name}");
 
         assert_eq!(service.state().wanted_in(&setup.library), vec![new], "{name}");
+        assert_eq!(service.state().wanted_in(copy.parent().unwrap()), vec![old], "{name}");
         run(&service, if whole_folder { Request::DeactivateFolder(setup.library.clone()) } else { Request::Deactivate(vec![new]) });
         assert_eq!(service.state().face(new), &FaceState::Inactive, "{name}");
         assert_eq!(service.state().face(old), &waits, "{name}");
@@ -1119,29 +1120,33 @@ fn turning_off_a_folder_keeps_the_new_font_asked_for_from_another() {
 /// is active from another folder, also while the system keeps the changed file active.
 #[test]
 fn turning_off_a_changed_file_the_system_keeps_active_leaves_the_copy_active() {
-    let setup = Setup::new("svc-off-kept-active");
-    let version = edited(HACK_REGULAR);
-    let entry = setup.font("Hack-Library.ttf", &version);
-    let (old, path) = (entry.faces[0].id, entry.key.path.clone());
-    let other = setup.root.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    let copy = other.join("Copy.ttf");
-    std::fs::write(&copy, &version).unwrap();
-    let copied = read_file(&copy).unwrap();
-    let os = Arc::new(Fake::default());
-    let service = setup.start(vec![entry, copied.clone()], &os);
-    run(&service, Request::Activate(vec![old]));
-    os.fail(&path, OsError::Failed("in use".into()));
-    run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
-    assert_eq!(os.registered(), [session(&path), session(&copy)].into(), "the system keeps the first file");
+    for whole_folder in [false, true] {
+        let setup = Setup::new("svc-off-kept-active");
+        let version = edited(HACK_REGULAR);
+        let entry = setup.font("Hack-Library.ttf", &version);
+        let (old, path) = (entry.faces[0].id, entry.key.path.clone());
+        let other = setup.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let copy = other.join("Copy.ttf");
+        std::fs::write(&copy, &version).unwrap();
+        let copied = read_file(&copy).unwrap();
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![entry, copied.clone()], &os);
+        run(&service, Request::Activate(vec![old]));
+        os.fail(&path, OsError::Failed("in use".into()));
+        run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
+        assert_eq!(os.registered(), [session(&path), session(&copy)].into(), "the system keeps the first file");
 
-    let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
-    changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
-    let new = changed.faces[0].id;
-    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), setup.status(false)));
-    run(&service, Request::Deactivate(vec![new]));
-    assert!(os.registered().contains(&session(&copy)));
-    assert!(setup.ledger().wants(old));
+        let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+        changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+        let new = changed.faces[0].id;
+        run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), setup.status(false)));
+        assert_eq!(service.state().wanted_in(&setup.library), vec![new], "the changed font counts once");
+        assert_eq!(service.state().wanted_in(&other), vec![old]);
+        run(&service, if whole_folder { Request::DeactivateFolder(setup.library.clone()) } else { Request::Deactivate(vec![new]) });
+        assert!(os.registered().contains(&session(&copy)), "whole folder: {whole_folder}");
+        assert!(setup.ledger().wants(old), "whole folder: {whole_folder}");
+    }
 }
 
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
