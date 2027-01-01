@@ -40,8 +40,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MAX_HINT_DELAY: Duration = Duration::from_secs(2);
 /// How long a file just read is looked at again on each poll: a copy may still be writing it.
 const SETTLING: Duration = Duration::from_secs(5);
-/// How often it does while it reads only installed fonts: each publish rebuilds the views over
-/// every family, and the installed fonts only fill in faces already listed.
+/// How often a long scan publishes while only installed fonts are left to analyze: each publish
+/// rebuilds the views over every family, and the installed fonts only fill in faces already listed.
 const PARTIAL_PUBLISH_INSTALLED: Duration = Duration::from_secs(5);
 /// How many times as long as the last publish took passes at least before the next one of a long
 /// scan: publishing takes longer the more fonts there are, and so does what the app does with each.
@@ -80,8 +80,10 @@ pub struct Options {
     pub debounce: Duration,
     /// How long after the last change the cache is written: 5 s. It is also written on shutdown.
     pub save_after: Duration,
-    /// How often reading and analyzing many files publish what is done so far: 1 s, or less often
-    /// when a publish takes long. Zero publishes after every batch of files.
+    /// How often a long scan publishes what it has read and analyzed so far: 1 s, or less often
+    /// when a publish takes long. Zero publishes after every batch of files read. While only
+    /// installed fonts are left to analyze, it publishes every 5 s instead (or less often when a
+    /// publish takes long), whatever this says.
     pub publish_every: Duration,
     /// Categories and main scripts known from elsewhere, applied to every snapshot
     /// ([`Snapshot::apply_hints`]); [`LibraryService::set_class_hints`] replaces them.
@@ -95,6 +97,11 @@ pub struct Options {
     /// How faces are put into families, in every snapshot ([`Snapshot::build_with`]):
     /// [`Grouping::Families`]. [`LibraryService::set_grouping`] changes it.
     pub grouping: Grouping,
+    /// The app lists the installed files after the start ([`LibraryService::set_installed`]): off.
+    /// One of them may hold a face that looks gone from the folders, so replacements are held back
+    /// until the first list is read. A library never sent one notes none; its cache keeps the old
+    /// faces' places for a later start.
+    pub awaits_installed: bool,
 }
 
 impl Default for Options {
@@ -110,6 +117,7 @@ impl Default for Options {
             show_hidden: false,
             copies: Arc::default(),
             grouping: Grouping::Families,
+            awaits_installed: false,
         }
     }
 }
@@ -348,7 +356,8 @@ struct Worker {
     /// `files` or `roots` changed since the last publish.
     changed: bool,
     published: bool,
-    /// Files may still be unread: from the start, and while a scan reads, until it is through.
+    /// Files may still be unread: from the start until they are looked at with no installed list
+    /// awaited ([`Options::awaits_installed`]), and while a scan reads, until it is through.
     reading: bool,
     /// The cache is behind `files` and `first_seen`.
     dirty: bool,
@@ -607,6 +616,8 @@ impl Worker {
             self.cache_behind();
             self.drop_unkept();
         }
+        // The list is here: the look at its files ends the wait.
+        self.options.awaits_installed = false;
         // The same list still asks for a look: a file may have changed in place.
         let mut paths: Vec<PathBuf> = self.installed.keys().cloned().collect();
         paths.sort();
@@ -761,9 +772,10 @@ impl Worker {
         if !self.read(&to_read) {
             return;
         }
-        let was_reading = std::mem::take(&mut self.reading);
+        // An installed file still to be listed may hold a face that looks gone.
+        let was_reading = std::mem::replace(&mut self.reading, self.options.awaits_installed);
         // The last publish may show every file already, but not yet what they replaced.
-        if was_reading && self.published && !self.changed {
+        if was_reading && !self.reading && self.published && !self.changed {
             let shown = Arc::clone(&lock(&self.shared.snapshot));
             if self.note_replaced(&shown) {
                 (self.wake)();
@@ -835,7 +847,7 @@ impl Worker {
     }
 
     /// How long a long scan waits after a publish before the next: `least`, or longer when a
-    /// publish takes long itself.
+    /// publish takes long itself; no wait when `least` is zero.
     fn publish_pause(&self, least: Duration) -> Duration {
         if least.is_zero() { least } else { least.max(self.publish_took * PARTIAL_PUBLISH_SHARE) }
     }

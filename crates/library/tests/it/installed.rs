@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use craft::i18n::Folder;
 use craft_font_library::{
-    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, MarksStore, Origin, QueryEngine, Replaced, Snapshot, View, read_file, scan,
+    ActivationIndex, FaceActivity, FaceId, FileEntry, Installed, LibraryService, MarksStore, Options, Origin, QueryEngine, Replaced, Snapshot, View,
+    Wake, WatchMode, cache, read_file, scan,
 };
 use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
@@ -184,5 +185,42 @@ fn a_face_left_only_in_a_private_installed_font_counts_as_replaced() {
         assert_eq!(after.face(old).is_none(), is_private, "private {is_private}: gone from the library");
         let replaced = Replaced { old, new: is_new(&after).unwrap() };
         assert_eq!(library.pending_replaced().contains(&replaced), is_private, "private {is_private}: replaced");
+    }
+}
+
+/// A copy of a face can be installed while the library is closed: its file is read only once the
+/// installed fonts are listed, after the library's folders.
+#[test]
+fn a_face_is_not_replaced_before_the_installed_fonts_are_read() {
+    for copy_installed in [true, false] {
+        let tmp = TempDir::new();
+        let own = tmp.write("library/font.ttf", HACK_REGULAR);
+        let cache = tmp.0.join("cache").join(cache::FILE_NAME);
+        let old = {
+            let (library, wakes) = start(vec![tmp.0.join("library")], Some(&cache));
+            hack_id(&wait_for(&library, &wakes, has_hack))
+        };
+        std::fs::write(&own, edited(HACK_REGULAR)).unwrap();
+        let installed = if copy_installed { vec![(tmp.write("system/font.ttf", HACK_REGULAR), Origin::System)] } else { Vec::new() };
+
+        let (send, wakes) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = send.send(());
+        });
+        let options = Options { cache: Some(cache), watch: WatchMode::Poll, awaits_installed: true, ..Options::default() };
+        let library = LibraryService::start(vec![tmp.0.join("library")], options, wake);
+        // A rescan ends after what was sent before it: the start's scan, then the list.
+        let rescanned = || {
+            library.rescan();
+            wait_for(&library, &wakes, |_| !library.rescanning())
+        };
+        rescanned();
+        assert!(library.pending_replaced().is_empty(), "copy installed {copy_installed}: nothing replaced before the list");
+
+        library.set_installed(installed);
+        let after = rescanned();
+        assert_eq!(after.face(old).is_some(), copy_installed, "copy installed {copy_installed}: still listed");
+        let expected = if copy_installed { vec![] } else { vec![Replaced { old, new: hack_id(&after) }] };
+        assert_eq!(library.pending_replaced(), expected, "copy installed {copy_installed}");
     }
 }
