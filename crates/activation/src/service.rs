@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use craft::font_catalog::Catalog;
-use craft_font_library::{Check, FaceFlags, FaceId, FileEntry, FileKey, Issue, ScannedFace, Snapshot, Stamp, Status, Wake, read_file, unpack};
+use craft_font_library::{Check, FaceFlags, FaceId, FileEntry, Issue, ScannedFace, Snapshot, Stamp, Status, Wake, read_file, unpack};
 
 use crate::backend::{FileJob, OsError, OsFonts};
 use crate::conflicts::{Answer, Clash, Conflict, Conflicts, Finding, InstalledIndex, Places, choice, classify, version};
@@ -665,8 +665,9 @@ fn waiting_by_file(queue: &VecDeque<Request>) -> HashSet<FaceId> {
 
 /// A file whose changed content a check refused, for one wanted face.
 struct RefusedChange {
-    /// The file as it was read.
-    key: FileKey,
+    /// The file as it was refused or, once it changed again, as the library last listed it with a
+    /// face in the same place.
+    entry: Arc<FileEntry>,
     /// The face that stands for the wanted one now.
     face: FaceId,
 }
@@ -1165,7 +1166,7 @@ impl Worker {
         }
         for (face, new) in old {
             self.notes.insert(face, state.clone());
-            self.refused_changes.insert(face, RefusedChange { key: c.entry.key.clone(), face: new });
+            self.refused_changes.insert(face, RefusedChange { entry: Arc::clone(&c.entry), face: new });
         }
     }
 
@@ -1462,7 +1463,7 @@ impl Worker {
         let held = self.held.iter().flat_map(|c| c.moves.iter().map(|&(old, new)| (old, new, c.entry.key.path.as_path())));
         // A refused change is kept until the next look at its file, also once the face is off.
         let refused = self.refused_changes.iter().filter(|(old, _)| self.journal.ledger().wants(**old));
-        held.chain(refused.map(|(&old, refused)| (old, refused.face, refused.key.path.as_path())))
+        held.chain(refused.map(|(&old, refused)| (old, refused.face, refused.entry.key.path.as_path())))
     }
 
     fn deactivate_all(&mut self) {
@@ -1570,7 +1571,10 @@ impl Worker {
 
         let ledger = self.journal.ledger();
         let registered = registered_faces(ledger);
-        self.notes.retain(|face, state| !matches!(state, FaceState::Waiting(_)) || (ledger.wants(*face) && !registered.contains(face)));
+        // A face whose changed file is back waits for that file's checks now, not for its folder.
+        let replaced: HashSet<FaceId> = changed.iter().flat_map(Candidate::old_faces).collect();
+        let waits = |face: &FaceId| ledger.wants(*face) && !registered.contains(face) && !replaced.contains(face);
+        self.notes.retain(|face, state| !matches!(state, FaceState::Waiting(_)) || waits(face));
         let snapshot = &self.snapshot;
         let notes = &mut self.notes;
         self.refused_changes.retain(|face, refused| {
@@ -1578,9 +1582,14 @@ impl Worker {
                 return false;
             }
             let now = snapshot.face(*face).and_then(|record| snapshot.preferred(record)).map(|(entry, _)| &entry.key);
-            let again = now.is_some_and(|key| *key != refused.key);
+            let again = now.is_some_and(|key| *key != refused.entry.key);
             if again {
                 notes.remove(face);
+            } else if let Some(entry) = snapshot.files.iter().find(|e| e.key.path == refused.entry.key.path)
+                && let Some(new) = same_place(&refused.entry, refused.face, entry)
+            {
+                // The file may have changed once more since it was refused.
+                *refused = RefusedChange { entry: Arc::clone(entry), face: new };
             }
             !again
         });
@@ -1974,10 +1983,8 @@ impl Worker {
             };
             let mut moves = Vec::new();
             for (old, face) in asked {
-                let was = c.entry.faces.iter().find(|f| f.id == face);
-                let now = was.and_then(|was| entry.faces.iter().find(|f| f.index == was.index && f.postscript_name == was.postscript_name));
-                match now {
-                    Some(now) => moves.push((old, now.id)),
+                match same_place(&c.entry, face, &entry) {
+                    Some(now) => moves.push((old, now)),
                     None => lost.push(old),
                 }
             }
@@ -2303,6 +2310,13 @@ fn moved(record: &LedgerFile, entry: &FileEntry) -> Vec<(FaceId, FaceId)> {
         .filter(|((_, name), new)| new.postscript_name.as_deref().unwrap_or_default() == name.as_str())
         .map(|((old, _), new)| (*old, new.id))
         .collect()
+}
+
+/// The face of `now` in the place `face` has in `was`, an earlier version of the file: at the same
+/// index, with the same PostScript name.
+fn same_place(was: &FileEntry, face: FaceId, now: &FileEntry) -> Option<FaceId> {
+    let was = was.faces.iter().find(|f| f.id == face)?;
+    now.faces.iter().find(|f| f.index == was.index && f.postscript_name == was.postscript_name).map(|f| f.id)
 }
 
 /// The integrity of a candidate's file: the library's result for it as read, else the ledger's

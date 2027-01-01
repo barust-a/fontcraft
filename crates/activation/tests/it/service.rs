@@ -958,7 +958,8 @@ fn a_deactivation_shows_before_the_files_left_in_a_question_are_checked_again() 
 }
 
 /// #185: a font turned off while its changed file waits for an answer, or was refused, stays off
-/// once the file is restored. One asked for from a copy is not that file's, so it stays wanted.
+/// once the file is restored, also when the file changed while its folder was unavailable. One asked
+/// for from a copy is not that file's, so it stays wanted.
 #[test]
 fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_restored() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -968,13 +969,14 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
         Folder,
         Everything,
     }
-    for refused in [false, true] {
+    for (refused, away) in [(false, false), (false, true), (true, false), (true, true)] {
         for (off, from_copy) in [(Off::New, false), (Off::Old, false), (Off::Folder, false), (Off::Everything, false), (Off::New, true)] {
-            let name = format!("{off:?} turned off, refused: {refused}, asked for from a copy: {from_copy}");
+            let name = format!("{off:?} turned off, refused: {refused}, changed while away: {away}, asked for from a copy: {from_copy}");
             let mut setup = Setup::new("svc-off-changed");
             setup.install("Hack-Regular.ttf", HACK_REGULAR);
             let version = edited(HACK_REGULAR);
             let entry = setup.font("Hack-Library.ttf", &version);
+            let listed = entry.clone();
             let (old, path) = (entry.faces[0].id, entry.key.path.clone());
             let os = Arc::new(Fake::default());
             let service = setup.start(vec![entry], &os);
@@ -989,6 +991,10 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
             answer_all();
             assert_eq!(os.registered(), [session(&path)].into(), "{name}");
 
+            if away {
+                run(&service, Request::LibraryChanged(setup.snapshot(vec![listed]), setup.status(true)));
+                assert_eq!(service.state().face(old), &FaceState::Waiting(Waiting::Offline), "{name}");
+            }
             let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
             if refused {
                 changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
@@ -1024,6 +1030,39 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
             assert_eq!(setup.ledger().wants(old), from_copy, "{name}");
         }
     }
+}
+
+/// #185: a file that changes again after a check refused it stands for the font with the face it
+/// holds now, so turning that one off keeps the font off once the file is restored.
+#[test]
+fn a_font_turned_off_after_its_refused_file_changed_again_stays_off_once_the_file_is_restored() {
+    let setup = Setup::new("svc-off-changed-twice");
+    let version = edited(HACK_REGULAR);
+    let entry = setup.font("Hack-Library.ttf", &version);
+    let old = entry.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry], &os);
+    let change = |file| run(&service, Request::LibraryChanged(setup.snapshot(vec![file]), setup.status(false)));
+    run(&service, Request::Activate(vec![old]));
+
+    let mut refused = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+    refused.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+    let first = refused.faces[0].id;
+    change(refused);
+    assert_eq!(service.state().wanted_in(&setup.library), vec![first]);
+
+    let again = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 4));
+    let second = again.faces[0].id;
+    assert_ne!(first, second);
+    change(again);
+    assert_eq!(service.state().wanted_in(&setup.library), vec![second]);
+    run(&service, Request::Activate(vec![second]));
+    assert_eq!(service.state().face(second), &FaceState::Active);
+
+    run(&service, Request::Deactivate(vec![second]));
+    change(setup.font("Hack-Library.ttf", &version));
+    assert_eq!(os.registered(), BTreeSet::new());
+    assert!(!setup.ledger().wants(old));
 }
 
 /// #185: turning off a changed file that waits, or its folder, leaves alone the copy of its earlier
