@@ -246,7 +246,7 @@ pub struct ActivationState {
     /// The file of each wanted face: the one registered for it, or the one it waits for.
     paths: HashMap<FaceId, PathBuf>,
     /// See [`ActivationState::wanted_in`].
-    removable: HashMap<FaceId, PathBuf>,
+    removable: Removable,
     /// The files registered in the system, each with the faces in it.
     registered: HashMap<PathBuf, Vec<FaceId>>,
     /// The worker published this, having read the ledger where it can be read.
@@ -269,9 +269,10 @@ impl ActivationState {
     }
 
     /// The wanted faces whose file is in `folder`: what [`Request::DeactivateFolder`] deactivates.
-    /// A face that a changed file waits with, or was refused with, stands for the one it replaced.
+    /// A face that a changed file waits with, or was refused with, stands for the one it replaced:
+    /// the font counts once, and turning the folder off gives up both.
     pub fn wanted_in(&self, folder: &Path) -> Vec<FaceId> {
-        in_folder(&self.removable, folder)
+        self.removable.in_folder(folder)
     }
 
     /// The file of the wanted `face`: the one registered for it, or the one it waits for; `None`
@@ -317,6 +318,26 @@ type KnownFiles<'a> = HashMap<FaceId, Vec<&'a Path>>;
 /// The first of the `known` files of `face` that isn't the one at `path`.
 fn other_known_file<'a>(known: &KnownFiles<'a>, face: FaceId, path: &Path) -> Option<&'a Path> {
     known.get(&face)?.iter().copied().find(|file| *file != path)
+}
+
+/// The faces that turning off a folder is about ([`Worker::removable_paths`]).
+#[derive(Clone, Debug, Default)]
+struct Removable {
+    /// The file of each.
+    paths: HashMap<FaceId, PathBuf>,
+    /// Each face a changed file replaced, with the face that stands for it now.
+    replaced: HashMap<FaceId, FaceId>,
+}
+
+impl Removable {
+    /// The faces whose file is in `folder`, but for a replaced face whose new one is among them: the
+    /// font counts once, by its new version. Turning the folder off gives up the replaced one too
+    /// ([`Worker::stood_for`]).
+    fn in_folder(&self, folder: &Path) -> Vec<FaceId> {
+        let faces = in_folder(&self.paths, folder);
+        let in_it: HashSet<FaceId> = faces.iter().copied().collect();
+        faces.into_iter().filter(|face| self.replaced.get(face).is_none_or(|new| !in_it.contains(new))).collect()
+    }
 }
 
 fn in_folder(paths: &HashMap<FaceId, PathBuf>, folder: &Path) -> Vec<FaceId> {
@@ -864,6 +885,10 @@ struct Worker {
     /// The records of files unregistered while their folder is unavailable, to register again
     /// without checks when they come back unchanged.
     withdrawn: Vec<LedgerFile>,
+    /// Wanted faces that wait for a file in an unavailable folder they were asked for from: a
+    /// record of `withdrawn` that another wanted face keeps doesn't stand for them, so they have
+    /// no part in a change of that file's content.
+    apart: HashSet<FaceId>,
     /// The library faces installed in the system.
     installed: HashSet<FaceId>,
     /// The library faces looked up in the installed fonts since they, or the ledger, last changed.
@@ -910,6 +935,7 @@ impl Worker {
             upkeep_error: None,
             failures: 0,
             withdrawn: Vec::new(),
+            apart: HashSet::new(),
             installed: HashSet::new(),
             looked_up: HashSet::new(),
             looked_at: 0,
@@ -1091,7 +1117,7 @@ impl Worker {
                 self.deactivate_all();
             }
             Request::DeactivateFolder(folder) => {
-                let faces = in_folder(&self.removable_paths(), &folder);
+                let faces = self.removable_paths().in_folder(&folder);
                 self.deactivate(&faces);
             }
             Request::Resolve(answers) => self.resolve(answers),
@@ -1174,6 +1200,7 @@ impl Worker {
             }
             self.notes.remove(&face);
             self.file_gone.remove(&face);
+            self.apart.remove(&face);
             let active = registered.contains(&face);
             if file.is_some() {
                 // The file named now is the one the user wants, not one that waits for an answer.
@@ -1208,15 +1235,19 @@ impl Worker {
                 unwant.push(face);
                 continue;
             }
+            let mut away = false;
             let reach = match &file {
                 Some(path) => match self.asked_file(face, path) {
                     Reach::File(entry) => Reach::File(entry),
                     // The file isn't gone: the face is active from a copy that can be reached, as any
                     // wanted face is, or waits.
-                    Reach::Unreachable(Waiting::Offline) if !active => match self.usable_copy(face) {
-                        Reach::File(entry) => Reach::File(entry),
-                        Reach::Unreachable(_) | Reach::NotInLibrary => Reach::Unreachable(Waiting::Offline),
-                    },
+                    Reach::Unreachable(Waiting::Offline) if !active => {
+                        away = true;
+                        match self.usable_copy(face) {
+                            Reach::File(entry) => Reach::File(entry),
+                            Reach::Unreachable(_) | Reach::NotInLibrary => Reach::Unreachable(Waiting::Offline),
+                        }
+                    }
                     Reach::Unreachable(_) | Reach::NotInLibrary => {
                         log::info!("face {face} can't be activated from {}: the file can't be reached or is leaving", path.display());
                         if !active {
@@ -1228,6 +1259,23 @@ impl Worker {
                 None if self.held.iter().any(|c| c.wanted.contains(&face)) => continue,
                 None => self.usable_copy(face),
             };
+            if away {
+                // A request for an unavailable file replaces the earlier one: the face is no longer
+                // tied to the records of the other files that are unavailable, which would give it a
+                // part in their change. A record is dropped unless another wanted face needs it.
+                let mut kept = false;
+                self.withdrawn.retain(|f| {
+                    if !f.faces.contains(&face) || Some(&f.path) == file.as_ref() {
+                        return true;
+                    }
+                    let needed = f.faces.iter().any(|x| *x != face && ledger.wants(*x));
+                    kept |= needed;
+                    needed
+                });
+                if kept {
+                    self.apart.insert(face);
+                }
+            }
             let entry = match reach {
                 Reach::File(entry) => entry,
                 Reach::NotInLibrary => {
@@ -1636,6 +1684,7 @@ impl Worker {
     fn deactivate_all(&mut self) {
         self.notes.retain(|_, state| *state == FaceState::Installed);
         self.withdrawn.clear();
+        self.apart.clear();
         self.open_decision(Vec::new(), Conflicts::default(), Vec::new());
         let ledger = self.journal.ledger();
         let unwant = ledger.intents.iter().map(|i| i.face).collect();
@@ -1725,7 +1774,9 @@ impl Worker {
                 // Its faces look for another copy.
                 Fate::Changed(_) if self.leaving.contains(path) => {}
                 Fate::Changed(entry) => {
-                    let moves: Vec<(FaceId, FaceId)> = moved(f, &entry).into_iter().filter(|(old, _)| wanted.contains(old)).collect();
+                    // A face asked for from another unavailable file has no part in this change.
+                    let moves: Vec<(FaceId, FaceId)> =
+                        moved(f, &entry).into_iter().filter(|(old, _)| wanted.contains(old) && !self.apart.contains(old)).collect();
                     if !moves.is_empty() {
                         changed.push(Candidate::moved(entry, moves));
                     }
@@ -1738,6 +1789,8 @@ impl Worker {
             return;
         }
         self.withdrawn = withdrawn;
+        let withdrawn = &self.withdrawn;
+        self.apart.retain(|face| wanted.contains(face) && withdrawn.iter().any(|f| f.faces.contains(face)));
 
         if !(restamp.is_empty() && relist.is_empty())
             && let Err(e) = self.journal.update(|l| {
@@ -2315,10 +2368,11 @@ impl Worker {
     /// for an answer about, in this order.
     fn known_files(&self) -> KnownFiles<'_> {
         let active = self.journal.ledger().files.iter().filter(|f| f.state == FileState::Active);
-        let on = active.chain(&self.withdrawn).map(|f| (f.path.as_path(), &f.faces));
+        let on = active.map(|f| (f.path.as_path(), &f.faces, false)).chain(self.withdrawn.iter().map(|f| (f.path.as_path(), &f.faces, true)));
         let mut files = KnownFiles::new();
-        for (path, faces) in on.chain(self.held.iter().map(|c| (c.entry.key.path.as_path(), &c.wanted))) {
-            for &face in faces {
+        for (path, faces, withdrawn) in on.chain(self.held.iter().map(|c| (c.entry.key.path.as_path(), &c.wanted, false))) {
+            // A face asked for from another unavailable file isn't tied to the one it was in.
+            for &face in faces.iter().filter(|face| !(withdrawn && self.apart.contains(face))) {
                 files.entry(face).or_default().push(path);
             }
         }
@@ -2327,7 +2381,7 @@ impl Worker {
 
     /// The file of each face that turning off a folder is about: that of each wanted face, and in
     /// place of a face that a changed file replaced, that of its new one.
-    fn removable_paths(&self) -> HashMap<FaceId, PathBuf> {
+    fn removable_paths(&self) -> Removable {
         let (known, mut paths) = (self.known_files(), self.wanted_paths());
         // A face that is on from another file is that file's, not the changed one's.
         for (old, new, path) in self.changed_faces() {
@@ -2340,7 +2394,9 @@ impl Worker {
         for (_, new, path) in self.changed_faces().filter(|(_, new, path)| !self.on_from_another(&known, *new, path)) {
             paths.insert(new, path.to_path_buf());
         }
-        paths
+        // Turning off the new face of each gives it up too ([`Worker::stood_for`]).
+        let replaced = self.replaced_faces(&known).map(|(old, new, _)| (old, new)).collect();
+        Removable { paths, replaced }
     }
 
     /// The file of each wanted face: the known one, the changed one that waits or was refused, or
@@ -2369,7 +2425,7 @@ impl Worker {
         let mut pending = pending.clone();
         if !folders.is_empty() {
             let paths = self.removable_paths();
-            pending.extend(folders.iter().flat_map(|folder| in_folder(&paths, folder)));
+            pending.extend(folders.iter().flat_map(|folder| paths.in_folder(folder)));
         }
         let ids: HashSet<FaceId> =
             wanted.iter().chain(&registered).chain(self.notes.keys()).chain(&pending).chain(&self.installed).copied().collect();
@@ -2401,9 +2457,13 @@ impl Worker {
     }
 
     /// The state of a wanted face that is not registered and has no note: its file is gone or
-    /// offline, or it waits to be registered again.
+    /// offline, or it waits to be registered again. The earlier face of a changed file that waits for
+    /// an answer isn't in the library, but its file is: it waits for the answer.
     fn waiting(&self, face: FaceId) -> FaceState {
-        let Some(record) = self.snapshot.face(face) else { return FaceState::Waiting(Waiting::Missing) };
+        let Some(record) = self.snapshot.face(face) else {
+            let replaced = self.held.iter().any(|c| c.moves.iter().any(|(old, _)| *old == face));
+            return if replaced { FaceState::Pending } else { FaceState::Waiting(Waiting::Missing) };
+        };
         let offline = self.snapshot.preferred(record).is_some_and(|(entry, _)| self.offline(&entry.key.path));
         if offline { FaceState::Waiting(Waiting::Offline) } else { FaceState::Pending }
     }

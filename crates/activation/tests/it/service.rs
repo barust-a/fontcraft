@@ -1112,6 +1112,9 @@ fn a_font_turned_off_while_its_changed_file_waits_stays_off_once_the_file_is_res
             change(vec![changed.clone()]);
             let state = service.state().face(new).clone();
             assert!(if refused { matches!(state, FaceState::Blocked(_)) } else { state == FaceState::Pending }, "{name}: {state:?}");
+            // Its earlier face has no file in the library now, but the changed file is there and waits.
+            let state = service.state().face(old).clone();
+            assert!(if refused { matches!(state, FaceState::Blocked(_)) } else { state == FaceState::Pending }, "{name}: {state:?}");
             let copy = setup.library.join("Copy.ttf");
             let mut others = Vec::new();
             if from_copy {
@@ -1223,6 +1226,72 @@ fn turning_off_a_changed_file_keeps_the_copy_asked_for_from_another_folder() {
         assert_eq!(service.state().face(old), &waits, "{name}");
         assert!(setup.ledger().wants(old), "{name}");
     }
+}
+
+/// #185: a copy asked for from another folder while both folders are unavailable replaces the wait
+/// for the changed file, so turning off the new version when that file returns leaves the copy wanted.
+#[test]
+fn a_copy_asked_for_while_both_folders_are_away_stays_wanted_when_the_changed_file_returns_first() {
+    let mut setup = Setup::new("svc-off-asked-away");
+    let version = edited(HACK_REGULAR);
+    let entry = setup.font("Hack-Library.ttf", &version);
+    let old = entry.faces[0].id;
+    let other = setup.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let copy = other.join("Copy.ttf");
+    std::fs::write(&copy, &version).unwrap();
+    let copied = read_file(&copy).unwrap();
+    setup.installed.push(setup.root.join("system").join("Hack-Regular.ttf"));
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry.clone(), copied.clone()], &os);
+    run(&service, Request::Activate(vec![old]));
+    assert_eq!(service.state().face(old), &FaceState::Active);
+
+    // The same font is installed only now, so both files have a question to answer.
+    setup.install("Hack-Regular.ttf", HACK_REGULAR);
+    run(&service, Request::CheckInstalled);
+    let away = Status { progress: None, unavailable: vec![setup.library.clone(), other.clone()] };
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![entry, copied.clone()]), away));
+    run(&service, Request::ActivateFrom(vec![(old, Some(copy.clone()))]));
+    assert_eq!(service.state().face(old), &FaceState::Waiting(Waiting::Offline));
+
+    let changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+    let new = changed.faces[0].id;
+    let only_other = Status { progress: None, unavailable: vec![other] };
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed.clone(), copied.clone()]), only_other));
+    assert_eq!(service.state().face(old), &FaceState::Waiting(Waiting::Offline));
+    assert_ne!(service.state().face(new), &FaceState::Pending);
+    run(&service, Request::Deactivate(vec![new]));
+    assert!(setup.ledger().wants(old));
+
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copied]), setup.status(false)));
+    assert!(setup.ledger().wants(old));
+    assert_eq!(service.state().face(old), &FaceState::Pending);
+}
+
+/// #185: a refused change whose new version is asked for while its folder is unavailable counts as
+/// one font for that folder, and turning the folder off gives up both faces.
+#[test]
+fn a_refused_change_whose_new_version_waits_for_its_folder_counts_once() {
+    let setup = Setup::new("svc-off-refused-away");
+    let entry = setup.font("Hack-Library.ttf", &edited(HACK_REGULAR));
+    let old = entry.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![entry], &os);
+    run(&service, Request::Activate(vec![old]));
+
+    let mut changed = setup.font("Hack-Library.ttf", &edited_at(HACK_REGULAR, 3));
+    changed.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+    let new = changed.faces[0].id;
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed.clone()]), setup.status(false)));
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed]), setup.status(true)));
+    run(&service, Request::Activate(vec![new]));
+    assert_eq!(service.state().face(new), &FaceState::Waiting(Waiting::Offline));
+    assert_eq!(service.state().wanted_in(&setup.library), vec![new]);
+
+    run(&service, Request::DeactivateFolder(setup.library.clone()));
+    assert!(!setup.ledger().wants(old));
+    assert!(!setup.ledger().wants(new));
 }
 
 /// #185: turning off the folder of a changed file that was refused leaves alone the same new font
